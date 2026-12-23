@@ -324,6 +324,7 @@ extension JSONParserDecoder {
         peekedMatchOffset: Int,
         peekedJumpOffset: Int
     ) throws(CodingError.Decoding) -> _JSONStructCursor {
+        _ = state._pushDictionaryCodingPath()
         let startPos = state.reader.readOffset
         let endPos = state.reader.endOffset
         #if _endian(little)
@@ -374,23 +375,19 @@ extension JSONParserDecoder {
     public mutating func _decodeStructFast<T: ~Copyable>(
         _ body: (inout JSONParserDecoder, inout _JSONStructCursor) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
-        let savedParent = state.currentTopCodingPathNode
-        var dictionaryNode = CodingPathNode.newDictionaryNode(withParent: savedParent)
-        return try withUnsafeMutablePointer(to: &dictionaryNode) { nodePtr throws(CodingError.Decoding) in
-            state.currentTopCodingPathNode = nodePtr
-            defer { state.currentTopCodingPathNode = savedParent }
+        let savedPathCount = state._codingPathCount
+        defer { state._popCodingPath(to: savedPathCount) }
 
-            var inner = JSONParserDecoder(state: self.state)
-            var cursor = try inner._enterStructFast(
-                midContainer: midContainer,
-                peekedMatchOffset: peekedMatchOffset,
-                peekedJumpOffset: peekedJumpOffset
-            )
-            let result = try body(&inner, &cursor)
-            try inner._exitStructFast(midContainer: midContainer, cursor: &cursor)
-            self.state.copyRelevantState(from: inner.state)
-            return result
-        }
+        var inner = JSONParserDecoder(state: self.state)
+        var cursor = try inner._enterStructFast(
+            midContainer: midContainer,
+            peekedMatchOffset: peekedMatchOffset,
+            peekedJumpOffset: peekedJumpOffset
+        )
+        let result = try body(&inner, &cursor)
+        try inner._exitStructFast(midContainer: midContainer, cursor: &cursor)
+        self.state.copyRelevantState(from: inner.state)
+        return result
     }
 
     @inline(never)
@@ -511,7 +508,7 @@ extension JSONParserDecoder {
             state.reader.readOffset = colonPos
             try state._consumeColonSlowDecoding()
         }
-        state.currentTopCodingPathNode.pointee.setDictionaryKey(start: keyStart, end: rawKeyEnd)
+        state._setTopDictionaryKey(start: keyStart, end: rawKeyEnd)
         return (keyStart, rawKeyEnd &- keyStart)
     }
 
@@ -547,7 +544,7 @@ extension JSONParserDecoder {
                         state.reader.readOffset = colonPos
                         try state._consumeColonSlowDecoding()
                     }
-                    state.currentTopCodingPathNode.pointee.setDictionaryKey(start: keyStart, end: stopOffset)
+                    state._setTopDictionaryKey(start: keyStart, end: stopOffset)
                     return (keyStart, stopOffset &- keyStart)
                 }
                 return (keyStart, -1)
@@ -568,7 +565,7 @@ extension JSONParserDecoder {
                     state.reader.readOffset = colonPos
                     try state._consumeColonSlowDecoding()
                 }
-                state.currentTopCodingPathNode.pointee.setDictionaryKey(start: keyStart, end: p)
+                state._setTopDictionaryKey(start: keyStart, end: p)
                 return (keyStart, p &- keyStart)
             }
             if _slowPath(b < 0x20 || b == ._backslash || b >= 0x80) {
@@ -603,7 +600,7 @@ extension JSONParserDecoder {
         } else {
             try state._consumeColonSlowDecoding()
         }
-        state.currentTopCodingPathNode.pointee.setDictionaryKey(start: keyStart, end: rawKeyEnd)
+        state._setTopDictionaryKey(start: keyStart, end: rawKeyEnd)
         return field
     }
 
@@ -648,7 +645,7 @@ extension JSONParserDecoder {
         } else {
             try state._consumeColonSlowDecoding()
         }
-        state.currentTopCodingPathNode.pointee.setDictionaryKey(start: keyStart, end: rawKeyEnd)
+        state._setTopDictionaryKey(start: keyStart, end: rawKeyEnd)
         return field
     }
 
@@ -743,7 +740,7 @@ extension JSONParserDecoder {
         let afterColon = pos &+ totalLen
         let skipSpace = (afterColon < end && bytes._loadByteUnchecked(afterColon) == ._space) ? 1 : 0
         state.reader.readOffset = afterColon &+ skipSpace
-        state.currentTopCodingPathNode.pointee.setDictionaryKey(
+        state._setTopDictionaryKey(
             start: pos &+ 1,
             end: pos &+ totalLen &- 2
         )

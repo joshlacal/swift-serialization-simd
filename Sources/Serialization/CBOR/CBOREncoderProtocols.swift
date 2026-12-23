@@ -22,8 +22,10 @@ public protocol CBOREncodable: ~Copyable {
 
 @available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
 extension CBOREncodable where Self: ~Copyable {
-    @inline(__always)
-    @_alwaysEmitIntoClient
+#if hasFeature(Embedded)
+    @inlinable
+    @inline(never)
+    @_optimize(size)
     public static func _encodeCBORArraySpan(_ span: Span<Self>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encodeArray(elementCount: span.count) { arrayEncoder throws(CodingError.Encoding) in
             for i in span.indices {
@@ -31,6 +33,17 @@ extension CBOREncodable where Self: ~Copyable {
             }
         }
     }
+#else
+    @inline(never)
+    @_optimize(size)
+    public static func _encodeCBORArraySpan(_ span: Span<Self>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder.encodeArray(elementCount: span.count) { arrayEncoder throws(CodingError.Encoding) in
+            for i in span.indices {
+                try arrayEncoder.encode(span[i])
+            }
+        }
+    }
+#endif
 }
 
 /// Types that can be encoded to CBOR with an explicit encoding context.
@@ -84,6 +97,11 @@ extension String: CBOREncodable {
     public func encode(to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encodeString(self)
     }
+
+    @inlinable
+    public static func _encodeCBORArraySpan(_ span: Span<String>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder._encodeStringSpan(span)
+    }
 }
 
 @available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
@@ -91,6 +109,11 @@ extension Int: CBOREncodable {
     @inlinable
     public func encode(to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encode(self)
+    }
+
+    @inlinable
+    public static func _encodeCBORArraySpan(_ span: Span<Int>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder._encodeIntSpan(span)
     }
 }
 
@@ -116,6 +139,11 @@ extension Int32: CBOREncodable {
     public func encode(to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encode(self)
     }
+
+    @inlinable
+    public static func _encodeCBORArraySpan(_ span: Span<Int32>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder._encodeInt32Span(span)
+    }
 }
 
 @available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
@@ -123,6 +151,11 @@ extension Int64: CBOREncodable {
     @inlinable
     public func encode(to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encode(self)
+    }
+
+    @inlinable
+    public static func _encodeCBORArraySpan(_ span: Span<Int64>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder._encodeInt64Span(span)
     }
 }
 
@@ -169,6 +202,11 @@ extension UInt32: CBOREncodable {
     public func encode(to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encode(self)
     }
+
+    @inlinable
+    public static func _encodeCBORArraySpan(_ span: Span<UInt32>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder._encodeUInt32Span(span)
+    }
 }
 
 @available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
@@ -176,6 +214,11 @@ extension UInt64: CBOREncodable {
     @inlinable
     public func encode(to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encode(self)
+    }
+
+    @inlinable
+    public static func _encodeCBORArraySpan(_ span: Span<UInt64>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder._encodeUInt64Span(span)
     }
 }
 
@@ -208,6 +251,11 @@ extension Bool: CBOREncodable {
     @inlinable
     public func encode(to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
         try encoder.encode(self)
+    }
+
+    @inlinable
+    public static func _encodeCBORArraySpan(_ span: Span<Bool>, to encoder: inout CBORDirectEncoder) throws(CodingError.Encoding) {
+        try encoder._encodeBoolSpan(span)
     }
 }
 

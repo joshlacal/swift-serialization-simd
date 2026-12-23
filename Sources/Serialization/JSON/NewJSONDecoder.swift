@@ -202,14 +202,13 @@ public struct NewJSONDecoder {
             if options.rejectsDuplicateKeys {
                 try Self._checkNoDuplicateKeys(wrapped, maximumDepth: options.maximumRecursionDepth, byteOffsetBias: -1)
             }
-            var node = JSONParserDecoder.CodingPathNode.root
-            return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-                let parserState = JSONParserDecoder.ParserState(unvalidatedUTF8Span: wrapped, options: options&, topCodingPathNode: ptr)
-                var inner = JSONParserDecoder(state: parserState)
-                let result = try inner.decode(type)
-                try inner._finishDecode()
-                return result
-            }
+            let pathOwner = _DecoderCodingPathOwner.acquire()
+            defer { pathOwner._endScope() }
+            let parserState = JSONParserDecoder.ParserState(unvalidatedUTF8Span: wrapped, options: options&, pathStorage: pathOwner.ptr)
+            var inner = JSONParserDecoder(state: parserState)
+            let result = try inner.decode(type)
+            try inner._finishDecode()
+            return result
         }
     }
 
@@ -229,14 +228,13 @@ public struct NewJSONDecoder {
             if options.rejectsDuplicateKeys {
                 try Self._checkNoDuplicateKeys(wrapped, maximumDepth: options.maximumRecursionDepth, byteOffsetBias: -1)
             }
-            var node = JSONParserDecoder.CodingPathNode.root
-            return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-                let parserState = JSONParserDecoder.ParserState(unvalidatedUTF8Span: wrapped, options: options&, topCodingPathNode: ptr)
-                var inner = JSONParserDecoder(state: parserState)
-                let result = try T._decodeCommon(from: &inner)
-                try inner._finishDecode()
-                return result
-            }
+            let pathOwner = _DecoderCodingPathOwner.acquire()
+            defer { pathOwner._endScope() }
+            let parserState = JSONParserDecoder.ParserState(unvalidatedUTF8Span: wrapped, options: options&, pathStorage: pathOwner.ptr)
+            var inner = JSONParserDecoder(state: parserState)
+            let result = try T._decodeCommon(from: &inner)
+            try inner._finishDecode()
+            return result
         }
     }
 
@@ -258,14 +256,13 @@ public struct NewJSONDecoder {
                 try Self._checkNoDuplicateKeys(wrapped, maximumDepth: options.maximumRecursionDepth, byteOffsetBias: -1)
             }
             let wrappedUTF8 = UTF8Span(unchecked: Span<UInt8>(_bytes: wrapped), isKnownASCII: isKnownASCII)
-            var node = JSONParserDecoder.CodingPathNode.root
-            return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-                let parserState = JSONParserDecoder.ParserState(utf8: wrappedUTF8, options: options&, topCodingPathNode: ptr)
-                var inner = JSONParserDecoder(state: parserState)
-                let result = try inner.decode(type)
-                try inner._finishDecode()
-                return result
-            }
+            let pathOwner = _DecoderCodingPathOwner.acquire()
+            defer { pathOwner._endScope() }
+            let parserState = JSONParserDecoder.ParserState(utf8: wrappedUTF8, options: options&, pathStorage: pathOwner.ptr)
+            var inner = JSONParserDecoder(state: parserState)
+            let result = try inner.decode(type)
+            try inner._finishDecode()
+            return result
         }
     }
 
@@ -287,61 +284,67 @@ public struct NewJSONDecoder {
                 try Self._checkNoDuplicateKeys(wrapped, maximumDepth: options.maximumRecursionDepth, byteOffsetBias: -1)
             }
             let wrappedUTF8 = UTF8Span(unchecked: Span<UInt8>(_bytes: wrapped), isKnownASCII: isKnownASCII)
-            var node = JSONParserDecoder.CodingPathNode.root
-            return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-                let parserState = JSONParserDecoder.ParserState(utf8: wrappedUTF8, options: options&, topCodingPathNode: ptr)
-                var inner = JSONParserDecoder(state: parserState)
-                let result = try T._decodeCommon(from: &inner)
-                try inner._finishDecode()
-                return result
-            }
+            let pathOwner = _DecoderCodingPathOwner.acquire()
+            defer { pathOwner._endScope() }
+            let parserState = JSONParserDecoder.ParserState(utf8: wrappedUTF8, options: options&, pathStorage: pathOwner.ptr)
+            var inner = JSONParserDecoder(state: parserState)
+            let result = try T._decodeCommon(from: &inner)
+            try inner._finishDecode()
+            return result
         }
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(copy bytes, copy options)
+    internal static func _beginRootDecode(
+        bytes: RawSpan,
+        options: _Borrow<Options>,
+        pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>
+    ) throws(CodingError.Decoding) -> JSONParserDecoder {
+        if options.pointer.pointee.rejectsDuplicateKeys {
+            try Self._checkNoDuplicateKeys(bytes, maximumDepth: options.pointer.pointee.maximumRecursionDepth)
+        }
+        let parserState = JSONParserDecoder.ParserState(
+            unvalidatedUTF8Span: bytes,
+            options: options,
+            pathStorage: pathStorage
+        )
+        return JSONParserDecoder(state: parserState)
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(copy utf8, copy options)
+    internal static func _beginRootDecode(
+        utf8: UTF8Span,
+        options: _Borrow<Options>,
+        pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>
+    ) throws(CodingError.Decoding) -> JSONParserDecoder {
+        if options.pointer.pointee.rejectsDuplicateKeys {
+            try Self._checkNoDuplicateKeys(utf8.span.bytes, maximumDepth: options.pointer.pointee.maximumRecursionDepth)
+        }
+        let parserState = JSONParserDecoder.ParserState(
+            utf8: utf8,
+            options: options,
+            pathStorage: pathStorage
+        )
+        return JSONParserDecoder(state: parserState)
     }
 
     // NOTE: RawSpan input is assumed to be UTF-8 (invalid UTF-8 is rejected). UTF-16/32 and BOM detection are not
     // implemented. Open question: transcode non-UTF-8 input or keep rejecting it?
     @inlinable
-    @inline(__always)
-    internal func _decode<T: JSONDecodable & ~Copyable>(_ type: T.Type, from bytes: RawSpan, closure: (inout JSONParserDecoder) throws(CodingError.Decoding) -> T) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        if localOptions.rejectsDuplicateKeys {
-            try Self._checkNoDuplicateKeys(bytes, maximumDepth: localOptions.maximumRecursionDepth)
-        }
-        var node = JSONParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-            let parserState = JSONParserDecoder.ParserState(unvalidatedUTF8Span: bytes, options: localOptions&, topCodingPathNode: ptr)
-            var inner = JSONParserDecoder(state: parserState)
-            let result = try closure(&inner)
-            try inner._finishDecode()
-            return result
-        }
-    }
-    
-    @inlinable
     public func decode<T: JSONDecodable & ~Copyable>(_ type: T.Type, from bytes: RawSpan) throws(CodingError.Decoding) -> T {
         if _slowPath(self.options.assumesTopLevelDictionary && Self._needsTopLevelDictionaryWrap(bytes)) {
             return try Self._decodeWrappedJSONBytes(type, from: bytes, options: self.options)
         }
-        return try _decode(type, from: bytes) { inner throws(CodingError.Decoding) in
-            try inner.decode(type)
-        }
-    }
-
-    @inlinable
-    @inline(__always)
-    internal func _decode<T: CommonDecodable>(_ type: T.Type, from bytes: RawSpan, closure: (inout JSONParserDecoder) throws(CodingError.Decoding) -> T) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        if localOptions.rejectsDuplicateKeys {
-            try Self._checkNoDuplicateKeys(bytes, maximumDepth: localOptions.maximumRecursionDepth)
-        }
-        var node = JSONParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-            let parserState = JSONParserDecoder.ParserState(unvalidatedUTF8Span: bytes, options: localOptions&, topCodingPathNode: ptr)
-            var inner = JSONParserDecoder(state: parserState)
-            let result = try closure(&inner)
-            try inner._finishDecode()
-            return result
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = try Self._beginRootDecode(bytes: bytes, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try inner.decode(type)
+        try inner._finishDecode()
+        return result
     }
 
     @_disfavoredOverload
@@ -350,26 +353,12 @@ public struct NewJSONDecoder {
         if _slowPath(self.options.assumesTopLevelDictionary && Self._needsTopLevelDictionaryWrap(bytes)) {
             return try Self._decodeWrappedCommonBytes(type, from: bytes, options: self.options)
         }
-        return try _decode(type, from: bytes) { parserDecoder throws(CodingError.Decoding) in
-            try T._decodeCommon(from: &parserDecoder)
-        }
-    }
-    
-    @inlinable
-    @inline(__always)
-    internal func _decode<T: JSONDecodable & ~Copyable>(_ type: T.Type, from utf8: UTF8Span, closure: (inout JSONParserDecoder) throws(CodingError.Decoding) -> T) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        if localOptions.rejectsDuplicateKeys {
-            try Self._checkNoDuplicateKeys(utf8.span.bytes, maximumDepth: localOptions.maximumRecursionDepth)
-        }
-        var node = JSONParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-            let parserState = JSONParserDecoder.ParserState(utf8: utf8, options: localOptions&, topCodingPathNode: ptr)
-            var inner = JSONParserDecoder(state: parserState)
-            let result = try closure(&inner)
-            try inner._finishDecode()
-            return result
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = try Self._beginRootDecode(bytes: bytes, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try T._decodeCommon(from: &inner)
+        try inner._finishDecode()
+        return result
     }
     
     @inlinable
@@ -377,26 +366,12 @@ public struct NewJSONDecoder {
         if _slowPath(self.options.assumesTopLevelDictionary && Self._needsTopLevelDictionaryWrap(utf8.span.bytes)) {
             return try Self._decodeWrappedJSONUTF8(type, from: utf8, options: self.options)
         }
-        return try _decode(type, from: utf8) { inner throws(CodingError.Decoding) in
-            try inner.decode(type)
-        }
-    }
-
-    @inlinable
-    @inline(__always)
-    internal func _decode<T: CommonDecodable>(_ type: T.Type, from utf8: UTF8Span, closure: (inout JSONParserDecoder) throws(CodingError.Decoding) -> T) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        if localOptions.rejectsDuplicateKeys {
-            try Self._checkNoDuplicateKeys(utf8.span.bytes, maximumDepth: localOptions.maximumRecursionDepth)
-        }
-        var node = JSONParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &node) { ptr throws(CodingError.Decoding) in
-            let parserState = JSONParserDecoder.ParserState(utf8: utf8, options: localOptions&, topCodingPathNode: ptr)
-            var inner = JSONParserDecoder(state: parserState)
-            let result = try closure(&inner)
-            try inner._finishDecode()
-            return result
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = try Self._beginRootDecode(utf8: utf8, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try inner.decode(type)
+        try inner._finishDecode()
+        return result
     }
 
     @_disfavoredOverload
@@ -405,9 +380,12 @@ public struct NewJSONDecoder {
         if _slowPath(self.options.assumesTopLevelDictionary && Self._needsTopLevelDictionaryWrap(utf8.span.bytes)) {
             return try Self._decodeWrappedCommonUTF8(type, from: utf8, options: self.options)
         }
-        return try _decode(type, from: utf8) { parserDecoder throws(CodingError.Decoding) in
-            try T._decodeCommon(from: &parserDecoder)
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = try Self._beginRootDecode(utf8: utf8, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try T._decodeCommon(from: &inner)
+        try inner._finishDecode()
+        return result
     }
 }
 

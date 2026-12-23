@@ -117,112 +117,127 @@ public struct NewJSONEncoder {
     // NOTE: These `GrowableEncodingBytes`-returning entry points are public so callers can take ownership of the
     // output buffer without a copy. Open question: keep them public or expose only the span-based form below?
     
-    @_disfavoredOverload
-    @inlinable
-    public func encode(_ value: borrowing some JSONEncodable & ~Copyable) throws(CodingError.Encoding) -> GrowableEncodingBytes {
-        var opts = self.options
-        let needsSort = opts.sortedKeys
-        let needsLegacyBracelessPostPass = needsSort && opts.assumesTopLevelDictionary
+    @usableFromInline
+    @frozen
+    internal struct _Session: ~Copyable {
+        @usableFromInline let box: UnsafeMutablePointer<_RawEncoderTLSBox>
+        @usableFromInline let statePtr: UnsafeMutablePointer<JSONDirectEncoder.State>
+        @usableFromInline let isTemporary: Bool
+        @usableFromInline let needsLegacyBracelessPostPass: Bool
+
+        @usableFromInline
+        @inline(__always)
+        init(
+            box: UnsafeMutablePointer<_RawEncoderTLSBox>,
+            statePtr: UnsafeMutablePointer<JSONDirectEncoder.State>,
+            isTemporary: Bool,
+            needsLegacyBracelessPostPass: Bool
+        ) {
+            self.box = box
+            self.statePtr = statePtr
+            self.isTemporary = isTemporary
+            self.needsLegacyBracelessPostPass = needsLegacyBracelessPostPass
+        }
+
+        @usableFromInline
+        @inline(never)
+        mutating func finish(originalOptions: Options) throws(CodingError.Encoding) -> GrowableEncodingBytes {
+            let hasUnsorted = statePtr.pointee.hasPotentiallyUnsortedObject
+            var encoded = GrowableEncodingBytes()
+            swap(&encoded, &statePtr.pointee.writer.data)
+            encoded._releaseIfEmpty()
+            if _slowPath(originalOptions.sortedKeys && (hasUnsorted || needsLegacyBracelessPostPass)) {
+                return try NewJSONEncoder._sortJSONKeys(
+                    encoded,
+                    pretty: originalOptions.pretty,
+                    assumesTopLevelDictionary: originalOptions.assumesTopLevelDictionary
+                )
+            }
+            return encoded
+        }
+
+        @inlinable
+        @inline(__always)
+        func _endScope() {}
+
+        deinit {
+            let newCapBytes = statePtr.pointee.codingPathCapacity &* MemoryLayout<JSONDirectEncoder.CodingPathNode>.stride
+            box.pointee.nodesRaw = UnsafeMutableRawPointer(statePtr.pointee.codingPathNodes)
+            box.pointee.nodesByteCapacity = newCapBytes
+            statePtr.deinitialize(count: 1)
+            _EncoderTLSPool.release(box, isTemporary: isTemporary)
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    internal static func _beginSession(options: Options, useScratch512: Bool) -> _Session {
+        var opts = options
+        let needsLegacyBracelessPostPass = opts.sortedKeys && opts.assumesTopLevelDictionary
         if _slowPath(needsLegacyBracelessPostPass) {
             opts.pretty = false
             opts.assumesTopLevelDictionary = false
         }
-        var rootNode = JSONDirectEncoder.CodingPathNode.root
-        var hasPotentiallyUnsortedObject = false
-        let encoded: GrowableEncodingBytes = try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-            try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                var state = JSONDirectEncoder.State(optionsPtr: optsPtr, topCodingPathNode: rootPtr)
-                try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                    var inner = JSONDirectEncoder(statePtr: statePtr)
-                    try value.encode(to: &inner)
-                }
-                hasPotentiallyUnsortedObject = state.hasPotentiallyUnsortedObject
-                return state.takeBytes()
-            }
+        let (box, isTemp) = _EncoderTLSPool.acquireJSON()
+        assert(MemoryLayout<JSONDirectEncoder.State>.size <= _RawEncoderTLSBox.stateSlabBytes)
+        let nodeCap = Swift.max(1, box.pointee.nodesByteCapacity / MemoryLayout<JSONDirectEncoder.CodingPathNode>.stride)
+        let nodes = box.pointee.nodesRaw.assumingMemoryBound(to: JSONDirectEncoder.CodingPathNode.self)
+        nodes[0] = .root
+        let statePtr = box.pointee.stateRaw.assumingMemoryBound(to: JSONDirectEncoder.State.self)
+        if useScratch512 && opts.initialCapacity <= _RawEncoderTLSBox.scratchBytes && !needsLegacyBracelessPostPass {
+            statePtr.initialize(to: JSONDirectEncoder.State(
+                options: opts,
+                codingPathNodes: nodes,
+                codingPathCapacity: nodeCap,
+                ownsCodingPathNodes: false,
+                stackBuffer: box.pointee.scratch512,
+                stackCapacity: _RawEncoderTLSBox.scratchBytes
+            ))
+        } else {
+            statePtr.initialize(to: JSONDirectEncoder.State(
+                options: opts,
+                codingPathNodes: nodes,
+                codingPathCapacity: nodeCap,
+                ownsCodingPathNodes: false
+            ))
         }
-        if _slowPath(needsSort && (hasPotentiallyUnsortedObject || needsLegacyBracelessPostPass)) {
-            return try Self._sortJSONKeys(
-                encoded,
-                pretty: self.options.pretty,
-                assumesTopLevelDictionary: self.options.assumesTopLevelDictionary
-            )
-        }
-        return encoded
+        return _Session(
+            box: box,
+            statePtr: statePtr,
+            isTemporary: isTemp,
+            needsLegacyBracelessPostPass: needsLegacyBracelessPostPass
+        )
+    }
+
+    @_disfavoredOverload
+    @inlinable
+    public func encode(_ value: borrowing some JSONEncodable & ~Copyable) throws(CodingError.Encoding) -> GrowableEncodingBytes {
+        var session = Self._beginSession(options: self.options, useScratch512: false)
+        defer { session._endScope() }
+        var inner = JSONDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        return try session.finish(originalOptions: self.options)
     }
     
     @_disfavoredOverload
     @inlinable
     public func encode(_ value: borrowing some CommonEncodable & ~Copyable) throws(CodingError.Encoding) -> GrowableEncodingBytes {
-        var opts = self.options
-        let needsSort = opts.sortedKeys
-        let needsLegacyBracelessPostPass = needsSort && opts.assumesTopLevelDictionary
-        if _slowPath(needsLegacyBracelessPostPass) {
-            opts.pretty = false
-            opts.assumesTopLevelDictionary = false
-        }
-        var rootNode = JSONDirectEncoder.CodingPathNode.root
-        var hasPotentiallyUnsortedObject = false
-        let encoded: GrowableEncodingBytes = try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-            try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                var state = JSONDirectEncoder.State(optionsPtr: optsPtr, topCodingPathNode: rootPtr)
-                try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                    var inner = JSONDirectEncoder(statePtr: statePtr)
-                    try value.encode(to: &inner)
-                }
-                hasPotentiallyUnsortedObject = state.hasPotentiallyUnsortedObject
-                return state.takeBytes()
-            }
-        }
-        if _slowPath(needsSort && (hasPotentiallyUnsortedObject || needsLegacyBracelessPostPass)) {
-            return try Self._sortJSONKeys(
-                encoded,
-                pretty: self.options.pretty,
-                assumesTopLevelDictionary: self.options.assumesTopLevelDictionary
-            )
-        }
-        return encoded
+        var session = Self._beginSession(options: self.options, useScratch512: false)
+        defer { session._endScope() }
+        var inner = JSONDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        return try session.finish(originalOptions: self.options)
     }
     
     // NOTE: Open question: replace this closure-based form with a span-returning interface once lifetime
     // dependence on a returned owner is expressible.
     @inlinable
     public func encode<T: ~Copyable>(_ value: borrowing some JSONEncodable & ~Copyable, _ resultSpanClosure: (RawSpan) throws(CodingError.Encoding) -> T) throws(CodingError.Encoding) -> T {
-        let needsSort = self.options.sortedKeys
-        let needsLegacyBracelessPostPass = needsSort && self.options.assumesTopLevelDictionary
-        if _fastPath(self.options.initialCapacity <= 512 && !needsLegacyBracelessPostPass) {
-            return try withUnsafeTemporaryAllocation(byteCount: 512, alignment: 16) { rawBuf throws(CodingError.Encoding) in
-                var opts = self.options
-                var rootNode = JSONDirectEncoder.CodingPathNode.root
-                var hasPotentiallyUnsortedObject = false
-                let bytes: GrowableEncodingBytes = try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-                    try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                        var state = JSONDirectEncoder.State(
-                            optionsPtr: optsPtr,
-                            topCodingPathNode: rootPtr,
-                            stackBuffer: rawBuf.baseAddress.unsafelyUnwrapped,
-                            stackCapacity: 512
-                        )
-                        try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                            var inner = JSONDirectEncoder(statePtr: statePtr)
-                            try value.encode(to: &inner)
-                        }
-                        hasPotentiallyUnsortedObject = state.hasPotentiallyUnsortedObject
-                        return state.takeBytes()
-                    }
-                }
-                if _slowPath(needsSort && hasPotentiallyUnsortedObject) {
-                    let sorted = try Self._sortJSONKeys(
-                        bytes,
-                        pretty: self.options.pretty,
-                        assumesTopLevelDictionary: self.options.assumesTopLevelDictionary
-                    )
-                    return try resultSpanClosure(sorted.span.bytes)
-                } else {
-                    return try resultSpanClosure(bytes.span.bytes)
-                }
-            }
-        }
-        let bytes: GrowableEncodingBytes = try self.encode(value)
+        var session = Self._beginSession(options: self.options, useScratch512: true)
+        defer { session._endScope() }
+        var inner = JSONDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        let bytes = try session.finish(originalOptions: self.options)
         return try resultSpanClosure(bytes.span.bytes)
     }
     
@@ -236,42 +251,11 @@ public struct NewJSONEncoder {
     
     @inlinable
     public func encode<T: ~Copyable>(_ value: borrowing some CommonEncodable & ~Copyable, _ resultSpanClosure: (RawSpan) throws(CodingError.Encoding) -> T) throws(CodingError.Encoding) -> T {
-        let needsSort = self.options.sortedKeys
-        let needsLegacyBracelessPostPass = needsSort && self.options.assumesTopLevelDictionary
-        if _fastPath(self.options.initialCapacity <= 512 && !needsLegacyBracelessPostPass) {
-            return try withUnsafeTemporaryAllocation(byteCount: 512, alignment: 16) { rawBuf throws(CodingError.Encoding) in
-                var opts = self.options
-                var rootNode = JSONDirectEncoder.CodingPathNode.root
-                var hasPotentiallyUnsortedObject = false
-                let bytes: GrowableEncodingBytes = try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-                    try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                        var state = JSONDirectEncoder.State(
-                            optionsPtr: optsPtr,
-                            topCodingPathNode: rootPtr,
-                            stackBuffer: rawBuf.baseAddress.unsafelyUnwrapped,
-                            stackCapacity: 512
-                        )
-                        try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                            var inner = JSONDirectEncoder(statePtr: statePtr)
-                            try value.encode(to: &inner)
-                        }
-                        hasPotentiallyUnsortedObject = state.hasPotentiallyUnsortedObject
-                        return state.takeBytes()
-                    }
-                }
-                if _slowPath(needsSort && hasPotentiallyUnsortedObject) {
-                    let sorted = try Self._sortJSONKeys(
-                        bytes,
-                        pretty: self.options.pretty,
-                        assumesTopLevelDictionary: self.options.assumesTopLevelDictionary
-                    )
-                    return try resultSpanClosure(sorted.span.bytes)
-                } else {
-                    return try resultSpanClosure(bytes.span.bytes)
-                }
-            }
-        }
-        let bytes: GrowableEncodingBytes = try self.encode(value)
+        var session = Self._beginSession(options: self.options, useScratch512: true)
+        defer { session._endScope() }
+        var inner = JSONDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        let bytes = try session.finish(originalOptions: self.options)
         return try resultSpanClosure(bytes.span.bytes)
     }
 }
@@ -1258,6 +1242,56 @@ public struct JSONDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
         try self.encodeBytes(bytes.span.bytes)
     }
     
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _beginDictionaryBodyFrame() throws(CodingError.Encoding) -> (omitBraces: Bool, savedPathCount: Int) {
+        guard _fastPath(state.depth < JSONWriter.maximumRecursionDepth) else {
+            throw _tooManyNestedError("dictionary")
+        }
+        let omitBraces = state.depth == 0 && state.options.assumesTopLevelDictionary
+        if _fastPath(!omitBraces) {
+            state.writer.write(ascii: ._openbrace)
+        } else if _slowPath(state.writer.pretty) {
+            state.writer.omitRootObjectBraces = true
+        }
+        let savedPathCount = state.codingPathCount
+        _ = state._pushDictionaryCodingPathNode()
+        state.depth &+= 1
+        return (omitBraces, savedPathCount)
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _abortDictionaryBodyFrame(omitBraces: Bool, wroteAnyKey: Bool, savedPathCount: Int) {
+        state.depth &-= 1
+        if wroteAnyKey && state.writer.pretty && !omitBraces {
+            state.writer.decIndent()
+        }
+        if _slowPath(omitBraces) {
+            state.writer.omitRootObjectBraces = false
+        }
+        state._popCodingPathNodes(to: savedPathCount)
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _endDictionaryBodyFrame(omitBraces: Bool, isEmpty: Bool, savedPathCount: Int) {
+        state.depth &-= 1
+        if _fastPath(!omitBraces) {
+            if _fastPath(!state.writer.pretty) {
+                state.writer.write(ascii: ._closebrace)
+            } else {
+                state.writer.finishObject(empty: isEmpty)
+            }
+        } else {
+            state.writer.omitRootObjectBraces = false
+        }
+        state._popCodingPathNodes(to: savedPathCount)
+    }
+
     @inlinable
     @_lifetime(self: copy self)
     public mutating func encodeDictionary(_ closure: (inout DictionaryEncoder) throws(CodingError.Encoding) -> Void) throws(CodingError.Encoding) {
@@ -1268,92 +1302,67 @@ public struct JSONDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
     @inlinable
     @_lifetime(self: copy self)
     internal mutating func _encodeDictionaryBody(_ closure: (inout DictionaryEncoder) throws(CodingError.Encoding) -> Void) throws(CodingError.Encoding) {
-        guard _fastPath(state.depth < JSONWriter.maximumRecursionDepth) else {
-            throw _tooManyNestedError("dictionary")
+        let (omitBraces, savedPathCount) = try _beginDictionaryBodyFrame()
+        var encoder = DictionaryEncoder(statePtr: self.statePtr)
+        do throws(CodingError.Encoding) {
+            try closure(&encoder)
+        } catch {
+            _abortDictionaryBodyFrame(omitBraces: omitBraces, wroteAnyKey: encoder.encodedFirstKey, savedPathCount: savedPathCount)
+            throw error
         }
-        let omitBraces = state.depth == 0 && state.options.assumesTopLevelDictionary
-        if _fastPath(!omitBraces) {
-            state.writer.write(ascii: ._openbrace)
-        } else if _slowPath(state.writer.pretty) {
-            state.writer.omitRootObjectBraces = true
-        }
+        _endDictionaryBodyFrame(omitBraces: omitBraces, isEmpty: !encoder.encodedFirstKey, savedPathCount: savedPathCount)
+    }
 
-        let savedParent = state.currentTopCodingPathNode
-        var dictionaryNode = CodingPathNode.emptyDictionary(parent: savedParent)
-        let statePtr = self.statePtr
-        try withUnsafeMutablePointer(to: &dictionaryNode) { nodePtr throws(CodingError.Encoding) in
-            statePtr.pointee.currentTopCodingPathNode = nodePtr
-            statePtr.pointee.depth &+= 1
-            var encoder = DictionaryEncoder(statePtr: statePtr)
-            do throws(CodingError.Encoding) {
-                try closure(&encoder)
-            } catch {
-                let wroteAnyKey = encoder.encodedFirstKey
-                statePtr.pointee.depth &-= 1
-                if wroteAnyKey && statePtr.pointee.writer.pretty && !omitBraces {
-                    statePtr.pointee.writer.decIndent()
-                }
-                if _slowPath(omitBraces) {
-                    statePtr.pointee.writer.omitRootObjectBraces = false
-                }
-                statePtr.pointee.currentTopCodingPathNode = savedParent
-                throw error
-            }
-            let isEmpty = !encoder.encodedFirstKey
-            statePtr.pointee.depth &-= 1
-            if _fastPath(!omitBraces) {
-                if _fastPath(!statePtr.pointee.writer.pretty) {
-                    statePtr.pointee.writer.write(ascii: ._closebrace)
-                } else {
-                    statePtr.pointee.writer.finishObject(empty: isEmpty)
-                }
-            } else {
-                statePtr.pointee.writer.omitRootObjectBraces = false
-            }
-            statePtr.pointee.currentTopCodingPathNode = savedParent
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _beginArrayFrame() throws(CodingError.Encoding) -> (savedPathCount: Int, arrayNodeIndex: Int) {
+        guard _fastPath(state.depth < JSONWriter.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
         }
+        state.writer.write(ascii: ._openbracket)
+        let savedPathCount = state.codingPathCount
+        let arrayNodeIndex = state._pushArrayCodingPathNode()
+        state.depth &+= 1
+        return (savedPathCount, arrayNodeIndex)
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _abortArrayFrame(wroteAnyValue: Bool, savedPathCount: Int) {
+        state.depth &-= 1
+        if wroteAnyValue && state.writer.pretty {
+            state.writer.decIndent()
+        }
+        state._popCodingPathNodes(to: savedPathCount)
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _endArrayFrame(isEmpty: Bool, savedPathCount: Int) {
+        state.depth &-= 1
+        if _fastPath(!state.writer.pretty) {
+            state.writer.write(ascii: ._closebracket)
+        } else {
+            state.writer.finishArray(empty: isEmpty)
+        }
+        state._popCodingPathNodes(to: savedPathCount)
     }
     
     @inlinable
     @_lifetime(self: copy self)
     public mutating func encodeArray(_ closure: (inout ArrayEncoder) throws(CodingError.Encoding) -> Void) throws(CodingError.Encoding) {
-        guard _fastPath(state.depth < JSONWriter.maximumRecursionDepth) else {
-            throw _tooManyNestedError("array")
+        let (savedPathCount, arrayNodeIndex) = try _beginArrayFrame()
+        var encoder = ArrayEncoder(statePtr: self.statePtr, codingPathIndex: arrayNodeIndex)
+        do throws(CodingError.Encoding) {
+            try closure(&encoder)
+        } catch {
+            _abortArrayFrame(wroteAnyValue: encoder.elementIndex >= 0, savedPathCount: savedPathCount)
+            throw error
         }
-        state.writer.write(ascii: ._openbracket)
-        
-        let savedParent = state.currentTopCodingPathNode
-        var arrayNode = CodingPathNode.array(-1, parent: savedParent)
-        let statePtr = self.statePtr
-        try withUnsafeMutablePointer(to: &arrayNode) { nodePtr throws(CodingError.Encoding) in
-            statePtr.pointee.depth &+= 1
-            var encoder = ArrayEncoder(statePtr: statePtr, codingPathNode: nodePtr)
-            do throws(CodingError.Encoding) {
-                try closure(&encoder)
-            } catch {
-                let wroteAnyValue = encoder.elementIndex >= 0
-                let pushedNode = encoder.hasPushedCodingPathNode
-                statePtr.pointee.depth &-= 1
-                if wroteAnyValue && statePtr.pointee.writer.pretty {
-                    statePtr.pointee.writer.decIndent()
-                }
-                if pushedNode {
-                    statePtr.pointee.currentTopCodingPathNode = savedParent
-                }
-                throw error
-            }
-            let isEmpty = encoder.elementIndex < 0
-            let pushedNode = encoder.hasPushedCodingPathNode
-            statePtr.pointee.depth &-= 1
-            if _fastPath(!statePtr.pointee.writer.pretty) {
-                statePtr.pointee.writer.write(ascii: ._closebracket)
-            } else {
-                statePtr.pointee.writer.finishArray(empty: isEmpty)
-            }
-            if _slowPath(pushedNode) {
-                statePtr.pointee.currentTopCodingPathNode = savedParent
-            }
-        }
+        _endArrayFrame(isEmpty: encoder.elementIndex < 0, savedPathCount: savedPathCount)
     }
 
     @usableFromInline
@@ -1587,7 +1596,7 @@ public struct JSONDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
         enclosingFieldKey: StaticString? = nil,
         isPreformattedPrefix: Bool = false
     ) throws(CodingError.Encoding) {
-        let dictNode = state.currentTopCodingPathNode
+        let dictNodeIndex = state.codingPathCount &- 1
         if let enclosingFieldKey, enclosingFieldKey.hasPointerRepresentation {
             let keyBuf: UnsafeBufferPointer<UInt8>
             if isPreformattedPrefix {
@@ -1596,29 +1605,21 @@ public struct JSONDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
             } else {
                 keyBuf = UnsafeBufferPointer(start: enclosingFieldKey.utf8Start, count: enclosingFieldKey.utf8CodeUnitCount)
             }
-            dictNode.pointee.setBorrowedDictionaryKey(keyBuf)
+            state.codingPathNodes[dictNodeIndex].setBorrowedDictionaryKey(keyBuf)
         }
-        var arrayNode: InlineArray = [
-            CodingPathNode.array(index, parent: dictNode)
-        ]
-        var nodeSpan = arrayNode.mutableSpan
-        state.currentTopCodingPathNode = nodeSpan.withUnsafeMutableBufferPointer {
-            $0.baseAddress!
-        }
+        let savedPathCount = state.codingPathCount
+        let arrayNodeIdx = state._pushArrayCodingPathNode()
+        state._setCodingPathArrayIndex(at: arrayNodeIdx, index)
         do throws(CodingError.Encoding) {
             try _encodeNonConformingFloat(value)
-            withExtendedLifetime(nodeSpan) {
-                state.currentTopCodingPathNode.unwindToParent()
-            }
+            state._popCodingPathNodes(to: savedPathCount)
             if enclosingFieldKey != nil {
-                dictNode.pointee.clearBorrowedDictionaryKey()
+                state.codingPathNodes[dictNodeIndex].clearBorrowedDictionaryKey()
             }
         } catch {
-            withExtendedLifetime(nodeSpan) {
-                state.currentTopCodingPathNode.unwindToParent()
-            }
+            state._popCodingPathNodes(to: savedPathCount)
             if enclosingFieldKey != nil {
-                dictNode.pointee.clearBorrowedDictionaryKey()
+                state.codingPathNodes[dictNodeIndex].clearBorrowedDictionaryKey()
             }
             throw error
         }
@@ -2408,56 +2409,171 @@ extension JSONDirectEncoder {
     @usableFromInline
     struct State: ~Copyable {
         @usableFromInline
-        let optionsPtr: UnsafePointer<Options>
+        var options: Options
         @usableFromInline
         var writer: JSONWriter
         @usableFromInline
         var depth: Int
         @usableFromInline
+        var codingPathNodes: UnsafeMutablePointer<CodingPathNode>
+        @usableFromInline
+        var codingPathCount: Int
+        @usableFromInline
+        var codingPathCapacity: Int
+        @usableFromInline
+        let ownsCodingPathNodes: Bool
+        @usableFromInline
         var currentTopCodingPathNode: UnsafeMutablePointer<CodingPathNode>
         @usableFromInline
         var hasPotentiallyUnsortedObject: Bool
 
-        @inlinable
-        var options: Options {
-            optionsPtr.pointee
-        }
-        
-        @inlinable
-        init(optionsPtr: UnsafePointer<Options>, topCodingPathNode: UnsafeMutablePointer<CodingPathNode>) {
-            self.optionsPtr = optionsPtr
+        @usableFromInline
+        init(
+            options: Options,
+            codingPathNodes: UnsafeMutablePointer<CodingPathNode>,
+            codingPathCapacity: Int,
+            ownsCodingPathNodes: Bool
+        ) {
+            self.options = options
             self.writer = JSONWriter(
-                pretty: optionsPtr.pointee.pretty,
-                withoutEscapingSlashes: optionsPtr.pointee.withoutEscapingSlashes,
-                initialCapacity: optionsPtr.pointee.initialCapacity
+                pretty: options.pretty,
+                withoutEscapingSlashes: options.withoutEscapingSlashes,
+                initialCapacity: options.initialCapacity
             )
             self.depth = 0
-            self.currentTopCodingPathNode = topCodingPathNode
+            self.codingPathNodes = codingPathNodes
+            self.codingPathCount = 1
+            self.codingPathCapacity = codingPathCapacity
+            self.ownsCodingPathNodes = ownsCodingPathNodes
+            self.currentTopCodingPathNode = codingPathNodes
             self.hasPotentiallyUnsortedObject = false
         }
 
-        @inlinable
+        @usableFromInline
         init(
-            optionsPtr: UnsafePointer<Options>,
-            topCodingPathNode: UnsafeMutablePointer<CodingPathNode>,
+            options: Options,
+            codingPathNodes: UnsafeMutablePointer<CodingPathNode>,
+            codingPathCapacity: Int,
+            ownsCodingPathNodes: Bool,
             stackBuffer: UnsafeMutableRawPointer,
             stackCapacity: Int
         ) {
-            self.optionsPtr = optionsPtr
+            self.options = options
             self.writer = JSONWriter(
-                pretty: optionsPtr.pointee.pretty,
-                withoutEscapingSlashes: optionsPtr.pointee.withoutEscapingSlashes,
+                pretty: options.pretty,
+                withoutEscapingSlashes: options.withoutEscapingSlashes,
                 stackBuffer: stackBuffer,
                 stackCapacity: stackCapacity
             )
             self.depth = 0
-            self.currentTopCodingPathNode = topCodingPathNode
+            self.codingPathNodes = codingPathNodes
+            self.codingPathCount = 1
+            self.codingPathCapacity = codingPathCapacity
+            self.ownsCodingPathNodes = ownsCodingPathNodes
+            self.currentTopCodingPathNode = codingPathNodes
             self.hasPotentiallyUnsortedObject = false
+        }
+
+        /// Compatibility initializer for `@testable` white-box tests constructing `State` directly.
+        @usableFromInline
+        init(optionsPtr: UnsafePointer<Options>, topCodingPathNode: UnsafeMutablePointer<CodingPathNode>) {
+            let opts = optionsPtr.pointee
+            let raw = UnsafeMutableRawPointer.allocate(
+                byteCount: 16 &* MemoryLayout<CodingPathNode>.stride,
+                alignment: 16
+            )
+            let nodes = raw.assumingMemoryBound(to: CodingPathNode.self)
+            nodes[0] = topCodingPathNode.pointee
+            self.options = opts
+            self.writer = JSONWriter(
+                pretty: opts.pretty,
+                withoutEscapingSlashes: opts.withoutEscapingSlashes,
+                initialCapacity: opts.initialCapacity
+            )
+            self.depth = 0
+            self.codingPathNodes = nodes
+            self.codingPathCount = 1
+            self.codingPathCapacity = 16
+            self.ownsCodingPathNodes = true
+            self.currentTopCodingPathNode = nodes
+            self.hasPotentiallyUnsortedObject = false
+        }
+
+        deinit {
+            if ownsCodingPathNodes {
+                UnsafeMutableRawPointer(codingPathNodes).deallocate()
+            }
+        }
+
+        @usableFromInline
+        @inline(never)
+        @_optimize(size)
+        mutating func _growCodingPathNodes() {
+            let newCap = Swift.max(codingPathCapacity &* 2, 32)
+            let newRaw = UnsafeMutableRawPointer.allocate(
+                byteCount: newCap &* MemoryLayout<CodingPathNode>.stride,
+                alignment: 16
+            )
+            let newNodes = newRaw.assumingMemoryBound(to: CodingPathNode.self)
+            newNodes.initialize(from: codingPathNodes, count: codingPathCount)
+            if codingPathCount > 1 {
+                for i in 1..<codingPathCount {
+                    newNodes[i].parent = newNodes.advanced(by: i &- 1)
+                }
+            }
+            UnsafeMutableRawPointer(codingPathNodes).deallocate()
+            codingPathNodes = newNodes
+            codingPathCapacity = newCap
+            currentTopCodingPathNode = newNodes.advanced(by: codingPathCount &- 1)
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _pushDictionaryCodingPathNode() -> Int {
+            let idx = codingPathCount
+            if _slowPath(idx >= codingPathCapacity) {
+                _growCodingPathNodes()
+            }
+            let parentPtr = codingPathNodes.advanced(by: idx &- 1)
+            let nodePtr = codingPathNodes.advanced(by: idx)
+            nodePtr.pointee = .emptyDictionary(parent: parentPtr)
+            codingPathCount = idx &+ 1
+            currentTopCodingPathNode = nodePtr
+            return idx
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _pushArrayCodingPathNode() -> Int {
+            let idx = codingPathCount
+            if _slowPath(idx >= codingPathCapacity) {
+                _growCodingPathNodes()
+            }
+            let parentPtr = codingPathNodes.advanced(by: idx &- 1)
+            let nodePtr = codingPathNodes.advanced(by: idx)
+            nodePtr.pointee = .array(-1, parent: parentPtr)
+            codingPathCount = idx &+ 1
+            currentTopCodingPathNode = nodePtr
+            return idx
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _popCodingPathNodes(to savedCount: Int) {
+            codingPathCount = savedCount
+            currentTopCodingPathNode = codingPathNodes.advanced(by: savedCount &- 1)
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _setCodingPathArrayIndex(at nodeIdx: Int, _ elementIndex: Int) {
+            codingPathNodes[nodeIdx].setArrayIndex(elementIndex)
         }
 
         @inlinable
         consuming func takeBytes() -> GrowableEncodingBytes {
-            var data = self.writer.data
+            var data = GrowableEncodingBytes()
+            swap(&data, &self.writer.data)
             data._releaseIfEmpty()
             return data
         }
@@ -4020,17 +4136,14 @@ extension JSONDirectEncoder {
         @usableFromInline
         var elementIndex: Int
         @usableFromInline
-        var hasPushedCodingPathNode: Bool
-        @usableFromInline
-        let arrayNodePtr: UnsafeMutablePointer<CodingPathNode>
+        let codingPathIndex: Int
         
         @inlinable
         @_lifetime(immortal)
-        init(statePtr: UnsafeMutablePointer<State>, codingPathNode: UnsafeMutablePointer<CodingPathNode>) {
+        init(statePtr: UnsafeMutablePointer<State>, codingPathIndex: Int) {
             self.innerEncoder = JSONDirectEncoder(statePtr: statePtr)
             self.elementIndex = -1
-            self.hasPushedCodingPathNode = false
-            self.arrayNodePtr = codingPathNode
+            self.codingPathIndex = codingPathIndex
         }
         
         @inlinable
@@ -4045,23 +4158,14 @@ extension JSONDirectEncoder {
             } else {
                 innerEncoder.state.writer.prepareForArrayElement(first: idx == 0)
             }
-            if _slowPath(!hasPushedCodingPathNode) {
-                hasPushedCodingPathNode = true
-                innerEncoder.state.currentTopCodingPathNode = arrayNodePtr
-            }
-            arrayNodePtr.pointee.setArrayIndex(idx)
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, idx)
             try elementEncoder(&innerEncoder)
         }
 
         @_optimize(size)
         public var codingPath: CodingPath {
-            if hasPushedCodingPathNode {
-                arrayNodePtr.pointee.setArrayIndex(elementIndex)
-                return innerEncoder.codingPath
-            }
             if elementIndex >= 0 {
-                let tempNode = CodingPathNode.array(elementIndex, parent: innerEncoder.state.currentTopCodingPathNode)
-                return CodingPath(tempNode.pathComponents)
+                innerEncoder.statePtr.pointee._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
             }
             return innerEncoder.codingPath
         }
@@ -4187,12 +4291,8 @@ extension JSONDirectEncoder.ArrayEncoder {
             innerEncoder.state.writer.writeFiniteDouble(value)
             return
         }
-        if hasPushedCodingPathNode {
-            arrayNodePtr.pointee.setArrayIndex(index)
-            try innerEncoder._encodeNonConformingFloat(value)
-        } else {
-            try innerEncoder._encodeNonConformingFloatInArray(at: index, value: value)
-        }
+        innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, index)
+        try innerEncoder._encodeNonConformingFloat(value)
     }
 
     @inline(__always)
@@ -4220,12 +4320,8 @@ extension JSONDirectEncoder.ArrayEncoder {
             innerEncoder.state.writer.writeFiniteFloat(value)
             return
         }
-        if hasPushedCodingPathNode {
-            arrayNodePtr.pointee.setArrayIndex(index)
-            try innerEncoder._encodeNonConformingFloat(value)
-        } else {
-            try innerEncoder._encodeNonConformingFloatInArray(at: index, value: value)
-        }
+        innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, index)
+        try innerEncoder._encodeNonConformingFloat(value)
     }
 
     @inline(__always)

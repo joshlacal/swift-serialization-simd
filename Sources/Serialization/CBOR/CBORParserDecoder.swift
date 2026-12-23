@@ -119,20 +119,21 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
 
     @inlinable
     public var rawCBORBytesAreCanonicalDAGCBOR: Bool {
-        let options = state.options[]
+        let options = state.options.pointer.pointee
         return options.profile == .dagCBOR && options.tagPolicy == .dagCBORLinkOnly
             && options.disallowFloats && !options.allowFiniteFloat64InSkippedFields
     }
 
     @inlinable
     public var codingPath: CodingPath {
-        state.currentTopCodingPathNode.pointee.path(in: state.reader.bytes)
+        state.codingPath
     }
 
     @usableFromInline
+    @inline(never)
     @_lifetime(self: copy self)
     internal mutating func _finishDecode() throws(CodingError.Decoding) {
-        if !state.options[].allowTrailingBytes && state.reader.readOffset != state.reader.endOffset {
+        if !state.options.pointer.pointee.allowTrailingBytes && state.reader.readOffset != state.reader.endOffset {
             throw CBORError.trailingBytes(offset: state.reader.readOffset).at(.init([]))
         }
     }
@@ -146,25 +147,78 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
         @usableFromInline var depth: Int
         @usableFromInline var nodesRemaining: Int
         @usableFromInline let options: _Borrow<NewCBORDecoder.Options>
-        @usableFromInline var currentTopCodingPathNode: UnsafeMutablePointer<CodingPathNode>
+        @usableFromInline let pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>
 
         @inlinable
         @_lifetime(copy bytes, copy options)
         init(
             bytes: RawSpan,
             options: _Borrow<NewCBORDecoder.Options>,
-            topCodingPathNode: UnsafeMutablePointer<CodingPathNode>
+            pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>
         ) {
             self.reader = DocumentReader(bytes: bytes)
             self.depth = 0
-            self.nodesRemaining = options[].maximumNodeCount
+            self.nodesRemaining = options.pointer.pointee.maximumNodeCount
             self.options = options
-            self.currentTopCodingPathNode = topCodingPathNode
+            self.pathStorage = pathStorage
         }
 
         @usableFromInline
         var codingPath: CodingPath {
-            self.currentTopCodingPathNode.pointee.path(in: self.reader.bytes)
+            _DecoderCodingPathStorage.buildCBORCodingPath(self.pathStorage, in: self.reader.bytes)
+        }
+
+        @inlinable
+        @inline(__always)
+        var _codingPathCount: Int {
+            pathStorage.pointee.count
+        }
+
+        @inlinable
+        @inline(__always)
+        var _topCodingPathEntry: _DecoderCodingPathEntry {
+            get { pathStorage.pointee.entries[pathStorage.pointee.count &- 1] }
+            nonmutating set { pathStorage.pointee.entries[pathStorage.pointee.count &- 1] = newValue }
+        }
+
+        @inlinable
+        @inline(__always)
+        func _pushDictionaryCodingPath() -> Int {
+            _DecoderCodingPathStorage.pushDictionary(pathStorage)
+        }
+
+        @inlinable
+        @inline(__always)
+        func _pushArrayCodingPath() -> Int {
+            _DecoderCodingPathStorage.pushArray(pathStorage)
+        }
+
+        @inlinable
+        @inline(__always)
+        func _popCodingPath(to savedCount: Int) {
+            pathStorage.pointee.count = savedCount
+        }
+
+        @inlinable
+        @inline(__always)
+        func _restoreCodingPath(count savedCount: Int, topEntry: _DecoderCodingPathEntry) {
+            pathStorage.pointee.count = savedCount
+            pathStorage.pointee.entries[savedCount &- 1] = topEntry
+        }
+
+        @inlinable
+        @inline(__always)
+        func _setTopDictionaryKey(start: Int, end: Int) {
+            pathStorage.pointee.entries[pathStorage.pointee.count &- 1] = _DecoderCodingPathEntry(
+                keyStart: start,
+                keyEndOrIndex: end
+            )
+        }
+
+        @inlinable
+        @inline(__always)
+        func _incrementTopArrayIndex() {
+            pathStorage.pointee.entries[pathStorage.pointee.count &- 1].keyEndOrIndex &+= 1
         }
 
         @inlinable
@@ -174,7 +228,6 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
             self.reader.readOffset = other.reader.readOffset
             self.depth = other.depth
             self.nodesRemaining = other.nodesRemaining
-            self.currentTopCodingPathNode = other.currentTopCodingPathNode
         }
 
         @inlinable
@@ -222,7 +275,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
         @inline(__always)
         @_lifetime(self: copy self)
         mutating func readArgument(info: UInt8) throws(CodingError.Decoding) -> UInt64 {
-            let isDAG = (options[].profile == .dagCBOR)
+            let isDAG = (options.pointer.pointee.profile == .dagCBOR)
             let off = reader.readOffset
             let end = reader.endOffset
             if _fastPath(info < 24) {
@@ -252,7 +305,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
         @inline(never)
         @_lifetime(self: copy self)
         mutating func skipValue() throws(CodingError.Decoding) {
-            let opts = options[]
+            let opts = options.pointer.pointee
             let start = reader.readOffset
             let end = reader.endOffset
             guard start < end else {
@@ -284,7 +337,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
         @inline(never)
         @_lifetime(self: copy self)
         mutating func validateAndSkipValue() throws(CodingError.Decoding) {
-            let opts = options[]
+            let opts = options.pointer.pointee
             let start = reader.readOffset
             let end = reader.endOffset
             guard start < end else {
@@ -314,8 +367,8 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
 
         /// Reads and validates a CBOR major-3 text string. Returns `(payloadStart, payloadLen, isASCII)`
         /// for definite strings, or `payloadStart == -1` with `materializedString` for `.rfc8949` indefinite strings.
-        @inlinable
-        @inline(__always)
+        @usableFromInline
+        @inline(never)
         @_lifetime(self: copy self)
         mutating func readTextStringBounds(
             indefiniteOut: inout String?
@@ -329,7 +382,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
             }
             let info = initial & 0x1F
             if _slowPath(info == 31) {
-                if options[].profile == .dagCBOR {
+                if options.pointer.pointee.profile == .dagCBOR {
                     try _throwCBOR(.indefiniteLengthNotAllowed(offset: itemOff))
                 }
                 indefiniteOut = try _readIndefiniteTextStringSlow()
@@ -464,9 +517,9 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
             let major = initial &>> 5
             let info = initial & 0x1F
             if _slowPath(info == 31) {
-                try _throwCBOR(options[].profile == .dagCBOR ? .indefiniteLengthNotAllowed(offset: itemOff) : .invalidAdditionalInfo(info: info, offset: itemOff))
+                try _throwCBOR(options.pointer.pointee.profile == .dagCBOR ? .indefiniteLengthNotAllowed(offset: itemOff) : .invalidAdditionalInfo(info: info, offset: itemOff))
             }
-            let opts = options[]
+            let opts = options.pointer.pointee
             if major == 0 {
                 let val = try readArgument(info: info)
                 if _slowPath(opts.safe53BitIntegersOnly && val > 9_007_199_254_740_991) {
@@ -504,7 +557,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
             let major = initial &>> 5
             let info = initial & 0x1F
             if _slowPath(info == 31) {
-                try _throwCBOR(options[].profile == .dagCBOR ? .indefiniteLengthNotAllowed(offset: itemOff) : .invalidAdditionalInfo(info: info, offset: itemOff))
+                try _throwCBOR(options.pointer.pointee.profile == .dagCBOR ? .indefiniteLengthNotAllowed(offset: itemOff) : .invalidAdditionalInfo(info: info, offset: itemOff))
             }
             guard _fastPath(major == 0) else {
                 if major == 1 {
@@ -514,7 +567,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
                 try _throwCBOR(.typeMismatch(expected: "unsigned integer", actual: "major \(major)", offset: itemOff))
             }
             let val = try readArgument(info: info)
-            let opts = options[]
+            let opts = options.pointer.pointee
             if _slowPath(opts.requireSigned64BitIntegers && val > UInt64(Int64.max)) {
                 try _throwCBOR(.integerOutOfRange(offset: itemOff))
             }
@@ -532,7 +585,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
         @_lifetime(self: copy self)
         mutating func decodeDoubleValue() throws(CodingError.Decoding) -> Double {
             let itemOff = reader.readOffset
-            guard _fastPath(!options[].disallowFloats) else {
+            guard _fastPath(!options.pointer.pointee.disallowFloats) else {
                 try _throwCBOR(.floatNotAllowed(offset: itemOff))
             }
             try consumeNodeBudget()
@@ -544,7 +597,7 @@ public struct CBORParserDecoder: CBORDecoderProtocol, ~Escapable {
             let off = reader.readOffset
             let end = reader.endOffset
             // DAG-CBOR floats are always 64-bit and finite.
-            let isDAG = options[].profile == .dagCBOR
+            let isDAG = options.pointer.pointee.profile == .dagCBOR
             switch info {
             case 25:
                 guard !isDAG else { try _throwCBOR(.floatNotAllowed(offset: itemOff)) }
@@ -766,7 +819,8 @@ extension CBORParserDecoder {
         @usableFromInline var lastPeekedKeyPayloadLen: Int
         @usableFromInline var lastPeekedKeyIsASCII: Bool
 
-        @inlinable
+        @usableFromInline
+        @inline(never)
         @_lifetime(copy parserState)
         init(
             parserState: ParserState,
@@ -793,7 +847,7 @@ extension CBORParserDecoder {
 
             if !midContainer {
                 let startOff = self.innerParser.state.reader.readOffset
-                let opts = self.innerParser.state.options[]
+                let opts = self.innerParser.state.options.pointer.pointee
                 guard _fastPath(self.innerParser.state.depth < opts.maximumRecursionDepth) else {
                     throw CBORError.depthLimitExceeded(offset: startOff).at(self.innerParser.codingPath)
                 }
@@ -868,7 +922,7 @@ extension CBORParserDecoder {
                     }
                 }
                 if _slowPath(innerParser.state.reader.readOffset == peekedMatchOffset) {
-                    if innerParser.state.options[].profile == .dagCBOR {
+                    if innerParser.state.options.pointer.pointee.profile == .dagCBOR {
                         let initial = innerParser.state.reader.bytes._loadByteUnchecked(peekedMatchOffset)
                         let info = initial & 0x1F
                         let headerLen: Int
@@ -919,7 +973,7 @@ extension CBORParserDecoder {
         ) throws(CodingError.Decoding) -> (start: Int, count: Int, isASCII: Bool) {
             let keyOff = innerParser.state.reader.readOffset
             let (kStart, kCount, isASCII) = try innerParser.state.readTextStringBounds(indefiniteOut: &indefiniteOut)
-            if innerParser.state.options[].profile == .dagCBOR {
+            if innerParser.state.options.pointer.pointee.profile == .dagCBOR {
                 if !isASCII { sawNonASCIIKey = true }
                 if prevKeyStart >= 0 {
                     let ok = try innerParser.state.reader.bytes.withUnsafeBytes { raw throws(CodingError.Decoding) -> Bool in
@@ -945,7 +999,7 @@ extension CBORParserDecoder {
                 prevKeyLen = kCount
             }
             if kStart >= 0 {
-                innerParser.state.currentTopCodingPathNode.pointee.setDictionaryKey(start: kStart, end: kStart &+ kCount)
+                innerParser.state._setTopDictionaryKey(start: kStart, end: kStart &+ kCount)
             }
             return (kStart, kCount, isASCII)
         }
@@ -1108,35 +1162,14 @@ extension CBORParserDecoder {
             return try withWrappingDecoder(closure)
         }
 
-        @inlinable
+        @usableFromInline
+        @inline(never)
+        @_optimize(size)
         @_lifetime(self: copy self)
-        public mutating func peekField<T: ~Copyable>(
-            key: StaticString,
-            decodeValue valueDecoderClosure: (inout ValueDecoder) throws(CodingError.Decoding) -> T
-        ) throws(CodingError.Decoding) -> T? {
-            let savedOffset = innerParser.state.reader.readOffset
-            let savedRemaining = remainingPairs
-            let savedNodes = innerParser.state.nodesRemaining
-            let savedPrevStart = prevKeyStart
-            let savedPrevLen = prevKeyLen
-            let savedSawNonASCII = sawNonASCIIKey
-            let savedEntryCount = entryCount
-
-            self.lastPeekedKeyStart = -1
-            self.lastPeekedAfterValue = -1
-            self.lastPeekedIsLeading = false
-
-            defer {
-                self.innerParser.state.reader.readOffset = savedOffset
-                self.remainingPairs = savedRemaining
-                self.innerParser.state.nodesRemaining = savedNodes
-                self.prevKeyStart = savedPrevStart
-                self.prevKeyLen = savedPrevLen
-                self.sawNonASCIIKey = savedSawNonASCII
-                self.entryCount = savedEntryCount
-            }
-
-            let isDAG = (innerParser.state.options[].profile == .dagCBOR)
+        internal mutating func _findPeekedStaticKey(
+            _ key: StaticString
+        ) throws(CodingError.Decoding) -> (rawKeyStart: Int, kStart: Int, kCount: Int, isASCII: Bool, pairIdx: Int)? {
+            let isDAG = (innerParser.state.options.pointer.pointee.profile == .dagCBOR)
             let targetLen: Int
             let targetPtr: UnsafePointer<UInt8>?
             var scalarBuf = InlineArray<4, UInt8>(repeating: 0)
@@ -1175,7 +1208,6 @@ extension CBORParserDecoder {
                     }
                 }
 
-                // Early-exit in DAG-CBOR once canonical order passes target: (curLen, curBytes) > (targetLen, targetBytes).
                 if isDAG && kCount > targetLen {
                     return nil
                 }
@@ -1212,24 +1244,7 @@ extension CBORParserDecoder {
                 }
 
                 if matched {
-                    let savedNode = innerParser.state.currentTopCodingPathNode.pointee
-                    if kStart >= 0 {
-                        innerParser.state.currentTopCodingPathNode.pointee.setDictionaryKey(start: kStart, end: kStart &+ kCount)
-                    }
-                    defer { self.innerParser.state.currentTopCodingPathNode.pointee = savedNode }
-                    let result: T
-                    do throws(CodingError.Decoding) {
-                        result = try valueDecoderClosure(&innerParser)
-                    } catch {
-                        try self.innerParser.state._rethrowWithCodingPath(error)
-                    }
-                    self.lastPeekedKeyStart = rawKeyStart
-                    self.lastPeekedAfterValue = innerParser.state.reader.readOffset
-                    self.lastPeekedIsLeading = (pairIdx == 0)
-                    self.lastPeekedKeyPayloadStart = kStart
-                    self.lastPeekedKeyPayloadLen = kCount
-                    self.lastPeekedKeyIsASCII = isASCII
-                    return result
+                    return (rawKeyStart, kStart, kCount, isASCII, pairIdx)
                 }
 
                 try innerParser.state.skipValue()
@@ -1238,6 +1253,57 @@ extension CBORParserDecoder {
             }
 
             return nil
+        }
+
+        @inlinable
+        @_lifetime(self: copy self)
+        public mutating func peekField<T: ~Copyable>(
+            key: StaticString,
+            decodeValue valueDecoderClosure: (inout ValueDecoder) throws(CodingError.Decoding) -> T
+        ) throws(CodingError.Decoding) -> T? {
+            let savedOffset = innerParser.state.reader.readOffset
+            let savedRemaining = remainingPairs
+            let savedNodes = innerParser.state.nodesRemaining
+            let savedPrevStart = prevKeyStart
+            let savedPrevLen = prevKeyLen
+            let savedSawNonASCII = sawNonASCIIKey
+            let savedEntryCount = entryCount
+
+            self.lastPeekedKeyStart = -1
+            self.lastPeekedAfterValue = -1
+            self.lastPeekedIsLeading = false
+
+            defer {
+                self.innerParser.state.reader.readOffset = savedOffset
+                self.remainingPairs = savedRemaining
+                self.innerParser.state.nodesRemaining = savedNodes
+                self.prevKeyStart = savedPrevStart
+                self.prevKeyLen = savedPrevLen
+                self.sawNonASCIIKey = savedSawNonASCII
+                self.entryCount = savedEntryCount
+            }
+
+            guard let found = try _findPeekedStaticKey(key) else {
+                return nil
+            }
+            let savedEntry = innerParser.state._topCodingPathEntry
+            if found.kStart >= 0 {
+                innerParser.state._setTopDictionaryKey(start: found.kStart, end: found.kStart &+ found.kCount)
+            }
+            defer { self.innerParser.state._topCodingPathEntry = savedEntry }
+            let result: T
+            do throws(CodingError.Decoding) {
+                result = try valueDecoderClosure(&innerParser)
+            } catch {
+                try self.innerParser.state._rethrowWithCodingPath(error)
+            }
+            self.lastPeekedKeyStart = found.rawKeyStart
+            self.lastPeekedAfterValue = innerParser.state.reader.readOffset
+            self.lastPeekedIsLeading = (found.pairIdx == 0)
+            self.lastPeekedKeyPayloadStart = found.kStart
+            self.lastPeekedKeyPayloadLen = found.kCount
+            self.lastPeekedKeyIsASCII = found.isASCII
+            return result
         }
 
         @inlinable
@@ -1299,9 +1365,9 @@ extension CBORParserDecoder {
                 }
                 innerParser.state.reader.readOffset = off &+ 1
             }
-            if _slowPath(innerParser.state.options[].profile == .dagCBOR && sawNonASCIIKey) {
+            if _slowPath(innerParser.state.options.pointer.pointee.profile == .dagCBOR && sawNonASCIIKey) {
                 let end = innerParser.state.reader.endOffset
-                let opts = innerParser.state.options[]
+                let opts = innerParser.state.options.pointer.pointee
                 let bodyStart = mapBodyStart
                 let count = entryCount
                 do throws(CBORError) {
@@ -1332,13 +1398,14 @@ extension CBORParserDecoder {
         @usableFromInline var innerParser: CBORParserDecoder
         @usableFromInline var remainingElements: Int // -1 for indefinite
 
-        @inlinable
+        @usableFromInline
+        @inline(never)
         @_lifetime(copy parserState)
         init(parserState: ParserState, midContainer: Bool) throws(CodingError.Decoding) {
             self.innerParser = CBORParserDecoder(state: parserState)
             if !midContainer {
                 let startOff = self.innerParser.state.reader.readOffset
-                let opts = self.innerParser.state.options[]
+                let opts = self.innerParser.state.options.pointer.pointee
                 guard _fastPath(self.innerParser.state.depth < opts.maximumRecursionDepth) else {
                     throw CBORError.depthLimitExceeded(offset: startOff).at(self.innerParser.codingPath)
                 }
@@ -1399,7 +1466,7 @@ extension CBORParserDecoder {
             _ closure: (inout CBORParserDecoder) throws(CodingError.Decoding) -> T
         ) throws(CodingError.Decoding) -> T? {
             guard try _hasNext() else { return nil }
-            innerParser.state.currentTopCodingPathNode.pointee.incrementArrayIndex()
+            innerParser.state._incrementTopArrayIndex()
             let pre = innerParser.state.reader.readOffset
             let result = try closure(&innerParser)
             if _slowPath(innerParser.state.reader.readOffset == pre) {
@@ -1415,7 +1482,7 @@ extension CBORParserDecoder {
             _ closure: (inout ElementDecoder) throws(CodingError.Decoding) -> Void
         ) throws(CodingError.Decoding) {
             while try _hasNext() {
-                innerParser.state.currentTopCodingPathNode.pointee.incrementArrayIndex()
+                innerParser.state._incrementTopArrayIndex()
                 let pre = innerParser.state.reader.readOffset
                 try closure(&innerParser)
                 if _slowPath(innerParser.state.reader.readOffset == pre) {
@@ -1430,7 +1497,7 @@ extension CBORParserDecoder {
         @_lifetime(self: copy self)
         internal mutating func _finish() throws(CodingError.Decoding) {
             while try _hasNext() {
-                innerParser.state.currentTopCodingPathNode.pointee.incrementArrayIndex()
+                innerParser.state._incrementTopArrayIndex()
                 try innerParser.state.skipValue()
                 if remainingElements > 0 { remainingElements &-= 1 }
             }
@@ -1456,30 +1523,26 @@ extension CBORParserDecoder {
     public mutating func decodeStruct<T: ~Copyable>(
         _ closure: (inout StructDecoder) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
-        let savedParent = state.currentTopCodingPathNode
-        var dictionaryNode = CodingPathNode.newDictionaryNode(withParent: savedParent)
-        return try withUnsafeMutablePointer(to: &dictionaryNode) { nodePtr throws(CodingError.Decoding) -> T in
-            state.currentTopCodingPathNode = nodePtr
-            defer { state.currentTopCodingPathNode = savedParent }
+        let savedPathCount = state._pushDictionaryCodingPath()
+        defer { state._popCodingPath(to: savedPathCount) }
 
-            var decoder = try StructDecoder(
-                parserState: self.state,
-                midContainer: self.midContainer,
-                containerStartOffset: self.containerStartOffset,
-                midRemainingPairs: self.midRemainingPairs,
-                peekedMatchOffset: self.peekedMatchOffset,
-                peekedJumpOffset: self.peekedJumpOffset,
-                midPrevKeyStart: self.midPrevKeyStart,
-                midPrevKeyLen: self.midPrevKeyLen,
-                midSawNonASCIIKey: self.midSawNonASCIIKey,
-                midMapBodyStart: self.midMapBodyStart,
-                midEntryCount: self.midEntryCount
-            )
-            let result = try closure(&decoder)
-            try decoder._finish(consumeIndefiniteBreak: !self.midContainer, decrementDepth: !self.midContainer)
-            self.state.copyRelevantState(from: decoder.innerParser.state)
-            return result
-        }
+        var decoder = try StructDecoder(
+            parserState: self.state,
+            midContainer: self.midContainer,
+            containerStartOffset: self.containerStartOffset,
+            midRemainingPairs: self.midRemainingPairs,
+            peekedMatchOffset: self.peekedMatchOffset,
+            peekedJumpOffset: self.peekedJumpOffset,
+            midPrevKeyStart: self.midPrevKeyStart,
+            midPrevKeyLen: self.midPrevKeyLen,
+            midSawNonASCIIKey: self.midSawNonASCIIKey,
+            midMapBodyStart: self.midMapBodyStart,
+            midEntryCount: self.midEntryCount
+        )
+        let result = try closure(&decoder)
+        try decoder._finish(consumeIndefiniteBreak: !self.midContainer, decrementDepth: !self.midContainer)
+        self.state.copyRelevantState(from: decoder.innerParser.state)
+        return result
     }
 
     @inlinable
@@ -1495,18 +1558,14 @@ extension CBORParserDecoder {
     public mutating func decodeArray<T: ~Copyable>(
         _ closure: (inout ArrayDecoder) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
-        let savedParent = state.currentTopCodingPathNode
-        var arrayNode = CodingPathNode.newArrayNode(withParent: savedParent)
-        return try withUnsafeMutablePointer(to: &arrayNode) { nodePtr throws(CodingError.Decoding) -> T in
-            state.currentTopCodingPathNode = nodePtr
-            defer { state.currentTopCodingPathNode = savedParent }
+        let savedPathCount = state._pushArrayCodingPath()
+        defer { state._popCodingPath(to: savedPathCount) }
 
-            var decoder = try ArrayDecoder(parserState: self.state, midContainer: self.midContainer)
-            let result = try closure(&decoder)
-            try decoder._finish()
-            self.state.copyRelevantState(from: decoder.innerParser.state)
-            return result
-        }
+        var decoder = try ArrayDecoder(parserState: self.state, midContainer: self.midContainer)
+        let result = try closure(&decoder)
+        try decoder._finish()
+        self.state.copyRelevantState(from: decoder.innerParser.state)
+        return result
     }
 
     @_optimize(size)
@@ -1515,36 +1574,32 @@ extension CBORParserDecoder {
         _ caseDecoder: (inout FieldDecoder) throws(CodingError.Decoding) -> Void,
         associatedValues valueDecoder: (inout StructDecoder) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
-        let savedParent = state.currentTopCodingPathNode
-        var outerNode = CodingPathNode.newDictionaryNode(withParent: savedParent)
-        return try withUnsafeMutablePointer(to: &outerNode) { nodePtr throws(CodingError.Decoding) in
-            state.currentTopCodingPathNode = nodePtr
-            defer { state.currentTopCodingPathNode = savedParent }
+        let savedPathCount = state._pushDictionaryCodingPath()
+        defer { state._popCodingPath(to: savedPathCount) }
 
-            var outer = try StructDecoder(parserState: self.state, midContainer: false)
-            guard try outer._hasNextPair() else {
-                throw CodingError.dataCorrupted(at: self.codingPath, debugDescription: "Expected 1-key map for enum case")
-            }
-            var indef: String? = nil
-            let (kStart, kCount, isASCII) = try outer._readAndValidateDAGKey(indefiniteOut: &indef)
-            let slice = kStart >= 0
-                ? outer.innerParser.state.reader.bytes.extracting(unchecked: kStart..<(kStart &+ kCount))
-                : RawSpan()
-            var fDec = FieldDecoder(rawSpan: slice, isASCII: isASCII, indefiniteString: indef)
-            try caseDecoder(&fDec)
-
-            var innerStruct = try StructDecoder(parserState: outer.innerParser.state, midContainer: false)
-            let result = try valueDecoder(&innerStruct)
-            try innerStruct._finish()
-            outer.innerParser.state.copyRelevantState(from: innerStruct.innerParser.state)
-            if outer.remainingPairs > 0 { outer.remainingPairs &-= 1 }
-            guard !(try outer._hasNextPair()) else {
-                throw CodingError.dataCorrupted(at: self.codingPath, debugDescription: "Expected exactly 1 key-value pair for enum case")
-            }
-            try outer._finish()
-            self.state.copyRelevantState(from: outer.innerParser.state)
-            return result
+        var outer = try StructDecoder(parserState: self.state, midContainer: false)
+        guard try outer._hasNextPair() else {
+            throw CodingError.dataCorrupted(at: self.codingPath, debugDescription: "Expected 1-key map for enum case")
         }
+        var indef: String? = nil
+        let (kStart, kCount, isASCII) = try outer._readAndValidateDAGKey(indefiniteOut: &indef)
+        let slice = kStart >= 0
+            ? outer.innerParser.state.reader.bytes.extracting(unchecked: kStart..<(kStart &+ kCount))
+            : RawSpan()
+        var fDec = FieldDecoder(rawSpan: slice, isASCII: isASCII, indefiniteString: indef)
+        try caseDecoder(&fDec)
+
+        var innerStruct = try StructDecoder(parserState: outer.innerParser.state, midContainer: false)
+        let result = try valueDecoder(&innerStruct)
+        try innerStruct._finish()
+        outer.innerParser.state.copyRelevantState(from: innerStruct.innerParser.state)
+        if outer.remainingPairs > 0 { outer.remainingPairs &-= 1 }
+        guard !(try outer._hasNextPair()) else {
+            throw CodingError.dataCorrupted(at: self.codingPath, debugDescription: "Expected exactly 1 key-value pair for enum case")
+        }
+        try outer._finish()
+        self.state.copyRelevantState(from: outer.innerParser.state)
+        return result
     }
 
     @inlinable
@@ -1613,6 +1668,24 @@ extension CBORParserDecoder {
         }
     }
 
+    #if hasFeature(Embedded)
+    @inlinable
+    #else
+    @usableFromInline
+    #endif
+    @inline(never)
+    @_optimize(size)
+    internal static func _copyByteArray<Element>(_ bytes: [UInt8]) -> [Element] {
+        [Element](unsafeUninitializedCapacity: bytes.count) { buf, initializedCount in
+            if !bytes.isEmpty {
+                bytes.withUnsafeBytes { src in
+                    UnsafeMutableRawBufferPointer(buf).copyMemory(from: src)
+                }
+            }
+            initializedCount = bytes.count
+        }
+    }
+
     @inlinable
     @_lifetime(self: copy self)
     public mutating func decode<Element: CBORDecodable>(
@@ -1620,24 +1693,27 @@ extension CBORParserDecoder {
         sizeHint: Int = 0
     ) throws(CodingError.Decoding) -> [Element] {
         if let bytes = try Element._decodeCBORByteArray(from: &self) {
-            return [Element](unsafeUninitializedCapacity: bytes.count) { buf, initializedCount in
-                if !bytes.isEmpty {
-                    bytes.withUnsafeBytes { src in
-                        UnsafeMutableRawBufferPointer(buf).copyMemory(from: src)
-                    }
-                }
-                initializedCount = bytes.count
-            }
+            return Self._copyByteArray(bytes)
         }
-        return try decodeArray { arrayDecoder throws(CodingError.Decoding) in
-            var result = [Element]()
-            let reserve = max(sizeHint, _cborCappedReservation(arrayDecoder.sizeHint ?? 0))
-            if reserve > 0 { result.reserveCapacity(reserve) }
-            try arrayDecoder.decodeEachElement { elementDecoder throws(CodingError.Decoding) in
-                result.append(try Element.decode(from: &elementDecoder))
+        let savedPathCount = state._pushArrayCodingPath()
+        defer { state._popCodingPath(to: savedPathCount) }
+
+        var arrayDecoder = try ArrayDecoder(parserState: self.state, midContainer: self.midContainer)
+        var result = [Element]()
+        let reserve = max(sizeHint, _cborCappedReservation(arrayDecoder.sizeHint ?? 0))
+        if reserve > 0 { result.reserveCapacity(reserve) }
+        while try arrayDecoder._hasNext() {
+            arrayDecoder.innerParser.state._incrementTopArrayIndex()
+            let pre = arrayDecoder.innerParser.state.reader.readOffset
+            result.append(try Element.decode(from: &arrayDecoder.innerParser))
+            if _slowPath(arrayDecoder.innerParser.state.reader.readOffset == pre) {
+                try arrayDecoder.innerParser.state.skipValue()
             }
-            return result
+            if arrayDecoder.remainingElements > 0 { arrayDecoder.remainingElements &-= 1 }
         }
+        try arrayDecoder._finish()
+        self.state.copyRelevantState(from: arrayDecoder.innerParser.state)
+        return result
     }
 
     @inlinable
@@ -1647,28 +1723,24 @@ extension CBORParserDecoder {
         context: inout Element.CBORDecodingContext,
         sizeHint: Int = 0
     ) throws(CodingError.Decoding) -> [Element] {
-        let savedParent = state.currentTopCodingPathNode
-        var arrayNode = CodingPathNode.newArrayNode(withParent: savedParent)
-        return try withUnsafeMutablePointer(to: &arrayNode) { nodePtr throws(CodingError.Decoding) in
-            state.currentTopCodingPathNode = nodePtr
-            defer { state.currentTopCodingPathNode = savedParent }
-            var arrayDecoder = try ArrayDecoder(parserState: self.state, midContainer: false)
-            var result = [Element]()
-            let reserve = max(sizeHint, _cborCappedReservation(arrayDecoder.sizeHint ?? 0))
-            if reserve > 0 { result.reserveCapacity(reserve) }
-            while try arrayDecoder._hasNext() {
-                arrayDecoder.innerParser.state.currentTopCodingPathNode.pointee.incrementArrayIndex()
-                let pre = arrayDecoder.innerParser.state.reader.readOffset
-                result.append(try Element.decode(from: &arrayDecoder.innerParser, context: &context))
-                if _slowPath(arrayDecoder.innerParser.state.reader.readOffset == pre) {
-                    try arrayDecoder.innerParser.state.skipValue()
-                }
-                if arrayDecoder.remainingElements > 0 { arrayDecoder.remainingElements &-= 1 }
+        let savedPathCount = state._pushArrayCodingPath()
+        defer { state._popCodingPath(to: savedPathCount) }
+        var arrayDecoder = try ArrayDecoder(parserState: self.state, midContainer: false)
+        var result = [Element]()
+        let reserve = max(sizeHint, _cborCappedReservation(arrayDecoder.sizeHint ?? 0))
+        if reserve > 0 { result.reserveCapacity(reserve) }
+        while try arrayDecoder._hasNext() {
+            arrayDecoder.innerParser.state._incrementTopArrayIndex()
+            let pre = arrayDecoder.innerParser.state.reader.readOffset
+            result.append(try Element.decode(from: &arrayDecoder.innerParser, context: &context))
+            if _slowPath(arrayDecoder.innerParser.state.reader.readOffset == pre) {
+                try arrayDecoder.innerParser.state.skipValue()
             }
-            try arrayDecoder._finish()
-            self.state.copyRelevantState(from: arrayDecoder.innerParser.state)
-            return result
+            if arrayDecoder.remainingElements > 0 { arrayDecoder.remainingElements &-= 1 }
         }
+        try arrayDecoder._finish()
+        self.state.copyRelevantState(from: arrayDecoder.innerParser.state)
+        return result
     }
 
     @inlinable
@@ -1678,7 +1750,7 @@ extension CBORParserDecoder {
         sizeHint: Int
     ) throws(CodingError.Decoding) -> [Element] {
         #if !hasFeature(Embedded)
-        if Element.self == UInt8.self && state.options[].bytesCodingStrategy == .byteString {
+        if Element.self == UInt8.self && state.options.pointer.pointee.bytesCodingStrategy == .byteString {
             if let bytes = try UInt8._decodeCBORByteArray(from: &self) {
                 return unsafeBitCast(bytes, to: [Element].self)
             }
@@ -1763,7 +1835,7 @@ extension CBORParserDecoder {
         let initial = try state.readInitialByte()
         let major = initial &>> 5
         let info = initial & 0x1F
-        let opts = state.options[]
+        let opts = state.options.pointer.pointee
         if _slowPath(info == 31) {
             try state._throwCBOR(opts.profile == .dagCBOR ? .indefiniteLengthNotAllowed(offset: off) : .invalidAdditionalInfo(info: info, offset: off))
         }
@@ -1891,7 +1963,7 @@ extension CBORParserDecoder {
             state.reader.readOffset = itemOff &+ 1
             let info = initial & 0x1F
             if _slowPath(info == 31) {
-                guard state.options[].profile != .dagCBOR else {
+                guard state.options.pointer.pointee.profile != .dagCBOR else {
                     try state._throwCBOR(.indefiniteLengthNotAllowed(offset: itemOff))
                 }
                 let assembled = try state._readIndefiniteByteStringSlow()
@@ -1907,7 +1979,7 @@ extension CBORParserDecoder {
             let slice = state.reader.bytes.extracting(unchecked: start..<(start &+ len))
             return try visitor.visitBytes(slice)
         }
-        if major == 4 && state.options[].bytesCodingStrategy == .array {
+        if major == 4 && state.options.pointer.pointee.bytesCodingStrategy == .array {
             var bytes = [UInt8]()
             try decodeArray { arrayDecoder throws(CodingError.Decoding) in
                 if let hint = arrayDecoder.sizeHint, hint > 0 { bytes.reserveCapacity(_cborCappedReservation(hint)) }
@@ -1928,7 +2000,7 @@ extension CBORParserDecoder {
         _ closure: (UInt64, inout Self) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
         let itemOff = state.reader.readOffset
-        let opts = state.options[]
+        let opts = state.options.pointer.pointee
         guard _fastPath(state.depth < opts.maximumRecursionDepth) else {
             try state._throwCBOR(.depthLimitExceeded(offset: itemOff))
         }
@@ -2002,7 +2074,7 @@ extension CBORParserDecoder {
         _ body: (RawSpan) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
         let itemOff = state.reader.readOffset
-        let opts = state.options[]
+        let opts = state.options.pointer.pointee
         guard _fastPath(state.depth < opts.maximumRecursionDepth) else {
             try state._throwCBOR(.depthLimitExceeded(offset: itemOff))
         }
@@ -2189,8 +2261,8 @@ extension CBORParserDecoder {
         let savedMidRemaining = midRemainingPairs
         let savedPeekMatch = peekedMatchOffset
         let savedPeekJump = peekedJumpOffset
-        let savedNodePtr = state.currentTopCodingPathNode
-        let savedNode = savedNodePtr.pointee
+        let savedPathCount = state._codingPathCount
+        let savedTopEntry = state._topCodingPathEntry
         do {
             return .success(try closure(&self))
         } catch {
@@ -2202,8 +2274,7 @@ extension CBORParserDecoder {
             midRemainingPairs = savedMidRemaining
             peekedMatchOffset = savedPeekMatch
             peekedJumpOffset = savedPeekJump
-            state.currentTopCodingPathNode = savedNodePtr
-            savedNodePtr.pointee = savedNode
+            state._restoreCodingPath(count: savedPathCount, topEntry: savedTopEntry)
             return .failure(error)
         }
     }
@@ -2227,7 +2298,7 @@ extension CBORParserDecoder {
         let initial = state.reader.bytes._loadByteUnchecked(off)
         let major = initial &>> 5
         let info = initial & 0x1F
-        let opts = state.options[]
+        let opts = state.options.pointer.pointee
 
         switch major {
         case 0:
@@ -2337,7 +2408,7 @@ extension CBORParserDecoder {
         let initial = state.reader.bytes._loadByteUnchecked(off)
         let major = initial &>> 5
         let info = initial & 0x1F
-        let opts = state.options[]
+        let opts = state.options.pointer.pointee
 
         switch major {
         case 0:
@@ -2468,7 +2539,7 @@ extension CBORParserDecoder {
         let primitive = try self.decodeCBORPrimitive()
         let adaptor = AdaptorDecoder(
             value: primitive,
-            decoderContext: CBORPrimitive.DecoderContext(userInfo: [:], options: state.options[]),
+            decoderContext: CBORPrimitive.DecoderContext(userInfo: [:], options: state.options.pointer.pointee),
             codingPath: self.codingPath.toCodingKeys()
         )
         do {
@@ -2531,7 +2602,7 @@ extension CBORParserDecoder.DictionaryDecoder: CommonStructDecoder, CommonDictio
         andValue valueDecoderClosure: (inout ValueDecoder) throws(CodingError.Decoding) -> Void
     ) throws(CodingError.Decoding) {
         while try _hasNextPair() {
-            if innerParser.state.options[].profile == .dagCBOR {
+            if innerParser.state.options.pointer.pointee.profile == .dagCBOR {
                 // In DAG-CBOR, keys must be text strings in strictly canonical order.
                 let savedOff = innerParser.state.reader.readOffset
                 var indef: String? = nil
@@ -2545,7 +2616,7 @@ extension CBORParserDecoder.DictionaryDecoder: CommonStructDecoder, CommonDictio
                     try innerParser.state.skipValue()
                 }
                 if kStart >= 0 {
-                    innerParser.state.currentTopCodingPathNode.pointee.setDictionaryKey(start: kStart, end: kStart &+ kCount)
+                    innerParser.state._setTopDictionaryKey(start: kStart, end: kStart &+ kCount)
                 }
             } else {
                 let preKey = innerParser.state.reader.readOffset
@@ -2572,7 +2643,7 @@ extension CBORParserDecoder.DictionaryDecoder: CommonStructDecoder, CommonDictio
         andValue valueDecoderClosure: (inout ValueDecoder) throws(CodingError.Decoding) -> Void
     ) throws(CodingError.Decoding) -> Bool {
         guard try _hasNextPair() else { return false }
-        if innerParser.state.options[].profile == .dagCBOR {
+        if innerParser.state.options.pointer.pointee.profile == .dagCBOR {
             let savedOff = innerParser.state.reader.readOffset
             var indef: String? = nil
             let (kStart, kCount, _) = try _readAndValidateDAGKey(indefiniteOut: &indef)
@@ -2584,7 +2655,7 @@ extension CBORParserDecoder.DictionaryDecoder: CommonStructDecoder, CommonDictio
                 try innerParser.state.skipValue()
             }
             if kStart >= 0 {
-                innerParser.state.currentTopCodingPathNode.pointee.setDictionaryKey(start: kStart, end: kStart &+ kCount)
+                innerParser.state._setTopDictionaryKey(start: kStart, end: kStart &+ kCount)
             }
         } else {
             let preKey = innerParser.state.reader.readOffset
