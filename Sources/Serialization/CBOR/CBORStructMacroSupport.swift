@@ -188,7 +188,7 @@ extension CBORParserDecoder {
     @inline(__always)
     internal mutating func _consumePeekedSkipIfAtOffset(_ cursor: inout _CBORStructCursor) {
         let peekOff = cursor.peekedMatchOffset
-        if state.options[].profile == .dagCBOR {
+        if state.options.pointer.pointee.profile == .dagCBOR {
             let initial = state.reader.bytes._loadByteUnchecked(peekOff)
             let info = initial & 0x1F
             let headerLen: Int
@@ -242,7 +242,7 @@ extension CBORParserDecoder {
         midEntryCount: Int
     ) throws(CodingError.Decoding) -> _CBORStructCursor {
         var cursor: _CBORStructCursor
-        let opts = state.options[]
+        let opts = state.options.pointer.pointee
         if !midContainer {
             let startOff = state.reader.readOffset
             guard _fastPath(state.depth < opts.maximumRecursionDepth) else {
@@ -362,9 +362,10 @@ extension CBORParserDecoder {
         midMapBodyStart: Int,
         midEntryCount: Int
     ) throws(CodingError.Decoding) -> _CBORStructCursor {
+        _ = state._pushDictionaryCodingPath()
         let startPos = state.reader.readOffset
         let endPos = state.reader.endOffset
-        let opts = state.options[]
+        let opts = state.options.pointer.pointee
         if _fastPath(!midContainer && state.depth < opts.maximumRecursionDepth && state.nodesRemaining > 0 && startPos < endPos) {
             let initial = state.reader.bytes._loadByteUnchecked(startPos)
             let major = initial &>> 5
@@ -405,13 +406,13 @@ extension CBORParserDecoder {
     }
 
     @usableFromInline
-    @inline(__always)
+    @inline(never)
     @_lifetime(self: copy self)
     internal mutating func _exitStructFast(
         midContainer: Bool,
         cursor: inout _CBORStructCursor
     ) throws(CodingError.Decoding) {
-        let needsNonASCIICheck = cursor.sawNonASCIIKey && state.options[].profile == .dagCBOR
+        let needsNonASCIICheck = cursor.sawNonASCIIKey && state.options.pointer.pointee.profile == .dagCBOR
         if !midContainer {
             if _fastPath(!cursor.hasMore && cursor.remainingPairs == 0 && !needsNonASCIICheck) {
                 state.depth &-= 1
@@ -432,29 +433,25 @@ extension CBORParserDecoder {
     public mutating func _decodeStructFast<T: ~Copyable>(
         _ body: (inout CBORParserDecoder, inout _CBORStructCursor) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
-        let savedParent = state.currentTopCodingPathNode
-        var dictionaryNode = CodingPathNode.newDictionaryNode(withParent: savedParent)
-        return try withUnsafeMutablePointer(to: &dictionaryNode) { nodePtr throws(CodingError.Decoding) in
-            state.currentTopCodingPathNode = nodePtr
-            defer { state.currentTopCodingPathNode = savedParent }
+        let savedPathCount = state._codingPathCount
+        defer { state._popCodingPath(to: savedPathCount) }
 
-            var inner = CBORParserDecoder(state: self.state)
-            var cursor = try inner._enterStructFast(
-                midContainer: midContainer,
-                midRemainingPairs: midRemainingPairs,
-                peekedMatchOffset: peekedMatchOffset,
-                peekedJumpOffset: peekedJumpOffset,
-                midPrevKeyStart: midPrevKeyStart,
-                midPrevKeyLen: midPrevKeyLen,
-                midSawNonASCIIKey: midSawNonASCIIKey,
-                midMapBodyStart: midMapBodyStart,
-                midEntryCount: midEntryCount
-            )
-            let result = try body(&inner, &cursor)
-            try inner._exitStructFast(midContainer: midContainer, cursor: &cursor)
-            self.state.copyRelevantState(from: inner.state)
-            return result
-        }
+        var inner = CBORParserDecoder(state: self.state)
+        var cursor = try inner._enterStructFast(
+            midContainer: midContainer,
+            midRemainingPairs: midRemainingPairs,
+            peekedMatchOffset: peekedMatchOffset,
+            peekedJumpOffset: peekedJumpOffset,
+            midPrevKeyStart: midPrevKeyStart,
+            midPrevKeyLen: midPrevKeyLen,
+            midSawNonASCIIKey: midSawNonASCIIKey,
+            midMapBodyStart: midMapBodyStart,
+            midEntryCount: midEntryCount
+        )
+        let result = try body(&inner, &cursor)
+        try inner._exitStructFast(midContainer: midContainer, cursor: &cursor)
+        self.state.copyRelevantState(from: inner.state)
+        return result
     }
 
     @inline(never)
@@ -521,7 +518,7 @@ extension CBORParserDecoder {
         let keyOff = state.reader.readOffset
         var indef: String? = nil
         let (kStart, kCount, isASCII) = try state.readTextStringBounds(indefiniteOut: &indef)
-        if state.options[].profile == .dagCBOR {
+        if state.options.pointer.pointee.profile == .dagCBOR {
             if !isASCII { cursor.sawNonASCIIKey = true }
             if cursor.prevKeyStart >= 0 {
                 try state.reader.bytes.withUnsafeBytes { raw throws(CodingError.Decoding) in
@@ -546,7 +543,7 @@ extension CBORParserDecoder {
         }
         cursor.entryCount &+= 1
         if kStart >= 0 {
-            state.currentTopCodingPathNode.pointee.setDictionaryKey(start: kStart, end: kStart &+ kCount)
+            state._setTopDictionaryKey(start: kStart, end: kStart &+ kCount)
             let slice = state.reader.bytes.extracting(unchecked: kStart..<(kStart &+ kCount))
             let fd = FieldDecoder(rawSpan: slice, isASCII: isASCII, indefiniteString: nil)
             return try fd.decode(F.self)
@@ -556,18 +553,18 @@ extension CBORParserDecoder {
         }
     }
 
-    /// Reads the next map key, enforces DAG-CBOR key type/UTF-8/canonical ordering on `cursor`,
-    /// updates `currentTopCodingPathNode`, and returns the matched `DecodingField` without
-    /// constructing `UTF8Span` or `String` on the definite-string fast path.
-    @inlinable
+    /// Outlined non-generic definite major-3 key scanner + DAG-CBOR canonical key validator.
+    /// Returns `(kStart, len)` (`len >= 0`) on the definite-string fast path, or `(0, -1)` when
+    /// `_readFieldKeySlow` is needed.
+    @usableFromInline
+    @inline(never)
     @_lifetime(self: copy self)
-    public mutating func _readFieldKey<F: _RawKeyDecodingField>(
-        _ fieldType: F.Type,
+    internal mutating func _scanCBORFieldKey(
         cursor: inout _CBORStructCursor
-    ) throws(CodingError.Decoding) -> F {
+    ) throws(CodingError.Decoding) -> (start: Int, count: Int) {
         let keyOff = state.reader.readOffset
         let end = state.reader.endOffset
-        let isDAG = (state.options[].profile == .dagCBOR)
+        let isDAG = (state.options.pointer.pointee.profile == .dagCBOR)
         if _fastPath(state.nodesRemaining > 0 && keyOff < end) {
             let initial = state.reader.bytes._loadByteUnchecked(keyOff)
             let major = initial &>> 5
@@ -613,14 +610,30 @@ extension CBORParserDecoder {
                         state.nodesRemaining &-= 1
                         state.reader.readOffset = strEnd
                         cursor.entryCount &+= 1
-                        state.currentTopCodingPathNode.pointee.setDictionaryKey(start: kStart, end: strEnd)
-                        return try state.reader.bytes.withUnsafeBytes { rawBuf throws(CodingError.Decoding) in
-                            let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self).advanced(by: kStart)
-                                ?? _NewCodableMacroSupport._emptyPtr
-                            return try F._fieldRawBytes(ptr, count: len)
-                        }
+                        state._setTopDictionaryKey(start: kStart, end: strEnd)
+                        return (kStart, len)
                     }
                 }
+            }
+        }
+        return (0, -1)
+    }
+
+    /// Reads the next map key, enforces DAG-CBOR key type/UTF-8/canonical ordering on `cursor`,
+    /// updates the coding-path stack, and returns the matched `DecodingField` without
+    /// constructing `UTF8Span` or `String` on the definite-string fast path.
+    @inlinable
+    @_lifetime(self: copy self)
+    public mutating func _readFieldKey<F: _RawKeyDecodingField>(
+        _ fieldType: F.Type,
+        cursor: inout _CBORStructCursor
+    ) throws(CodingError.Decoding) -> F {
+        let (kStart, len) = try _scanCBORFieldKey(cursor: &cursor)
+        if _fastPath(len >= 0) {
+            return try state.reader.bytes.withUnsafeBytes { rawBuf throws(CodingError.Decoding) in
+                let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self).advanced(by: kStart)
+                    ?? _NewCodableMacroSupport._emptyPtr
+                return try F._fieldRawBytes(ptr, count: len)
             }
         }
         return try _readFieldKeySlow(F.self, cursor: &cursor)
@@ -708,7 +721,7 @@ extension CBORParserDecoder {
             guard scalar.value < 0x80, pos < end else { return false }
             let headerByte = UInt8(truncatingIfNeeded: scalar.value)
             guard headerByte == 0x60, bytes._loadByteUnchecked(pos) == 0x60 else { return false }
-            if cursor.prevKeyStart >= 0 && state.options[].profile == .dagCBOR {
+            if cursor.prevKeyStart >= 0 && state.options.pointer.pointee.profile == .dagCBOR {
                 return false
             }
             state.nodesRemaining &-= 1
@@ -717,7 +730,7 @@ extension CBORParserDecoder {
             cursor.prevKeyLen = 0
             cursor.entryCount &+= 1
             state.reader.readOffset = keyStart
-            state.currentTopCodingPathNode.pointee.setDictionaryKey(start: keyStart, end: keyStart)
+            state._setTopDictionaryKey(start: keyStart, end: keyStart)
             return true
         }
         let totalLen = preframedKey.utf8CodeUnitCount
@@ -757,7 +770,7 @@ extension CBORParserDecoder {
         let payloadStart = pos &+ headerLen
         let payloadLen = totalLen &- headerLen
 
-        if _slowPath(cursor.prevKeyStart >= 0 && state.options[].profile == .dagCBOR) {
+        if _slowPath(cursor.prevKeyStart >= 0 && state.options.pointer.pointee.profile == .dagCBOR) {
             if payloadLen < cursor.prevKeyLen {
                 return false
             }
@@ -779,7 +792,7 @@ extension CBORParserDecoder {
             cursor.sawNonASCIIKey = true
         }
         state.reader.readOffset = pos &+ totalLen
-        state.currentTopCodingPathNode.pointee.setDictionaryKey(
+        state._setTopDictionaryKey(
             start: payloadStart,
             end: pos &+ totalLen
         )

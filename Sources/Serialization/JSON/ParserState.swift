@@ -46,27 +46,86 @@ extension JSONParserDecoder {
         let options: _Borrow<NewJSONDecoder.Options>
         
         @usableFromInline
-        var currentTopCodingPathNode: UnsafeMutablePointer<CodingPathNode>
+        let pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>
         
         @inlinable
         @_lifetime(copy span, copy options)
-        init(unvalidatedUTF8Span span: RawSpan, options: _Borrow<NewJSONDecoder.Options>, topCodingPathNode: UnsafeMutablePointer<CodingPathNode>) {
+        init(unvalidatedUTF8Span span: RawSpan, options: _Borrow<NewJSONDecoder.Options>, pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>) {
             self.reader = .init(bytes: span)
             self.options = options
-            self.currentTopCodingPathNode = topCodingPathNode
+            self.pathStorage = pathStorage
         }
         
         @inlinable
         @_lifetime(copy utf8, copy options)
-        init(utf8: UTF8Span, options: _Borrow<NewJSONDecoder.Options>, topCodingPathNode: UnsafeMutablePointer<CodingPathNode>) {
+        init(utf8: UTF8Span, options: _Borrow<NewJSONDecoder.Options>, pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>) {
             self.reader = .init(utf8: utf8)
             self.options = options
-            self.currentTopCodingPathNode = topCodingPathNode
+            self.pathStorage = pathStorage
         }
         
         @usableFromInline
         var codingPath: CodingPath {
-            self.currentTopCodingPathNode.pointee.path(in: self.reader.bytes)
+            _DecoderCodingPathStorage.buildJSONCodingPath(self.pathStorage, in: self.reader.bytes)
+        }
+
+        @inlinable
+        @inline(__always)
+        var _codingPathCount: Int {
+            pathStorage.pointee.count
+        }
+
+        @inlinable
+        @inline(__always)
+        var _topCodingPathEntry: _DecoderCodingPathEntry {
+            get { pathStorage.pointee.entries[pathStorage.pointee.count &- 1] }
+            nonmutating set { pathStorage.pointee.entries[pathStorage.pointee.count &- 1] = newValue }
+        }
+
+        @inlinable
+        @inline(__always)
+        func _pushDictionaryCodingPath() -> Int {
+            _DecoderCodingPathStorage.pushDictionary(pathStorage)
+        }
+
+        @inlinable
+        @inline(__always)
+        func _pushArrayCodingPath() -> Int {
+            _DecoderCodingPathStorage.pushArray(pathStorage)
+        }
+
+        @inlinable
+        @inline(__always)
+        func _popCodingPath(to savedCount: Int) {
+            pathStorage.pointee.count = savedCount
+        }
+
+        @inlinable
+        @inline(__always)
+        func _restoreCodingPath(count savedCount: Int, topEntry: _DecoderCodingPathEntry) {
+            pathStorage.pointee.count = savedCount
+            pathStorage.pointee.entries[savedCount &- 1] = topEntry
+        }
+
+        @inlinable
+        @inline(__always)
+        func _setTopDictionaryKey(start: Int, end: Int) {
+            pathStorage.pointee.entries[pathStorage.pointee.count &- 1] = _DecoderCodingPathEntry(
+                keyStart: start,
+                keyEndOrIndex: end
+            )
+        }
+
+        @inlinable
+        @inline(__always)
+        func _incrementTopArrayIndex() {
+            pathStorage.pointee.entries[pathStorage.pointee.count &- 1].keyEndOrIndex &+= 1
+        }
+
+        @inlinable
+        @inline(__always)
+        func _setTopArrayIndex(_ index: Int) {
+            pathStorage.pointee.entries[pathStorage.pointee.count &- 1].keyEndOrIndex = index
         }
 
         /// The deepest array and object nesting this parse accepts
@@ -74,7 +133,7 @@ extension JSONParserDecoder {
         @inlinable
         @inline(__always)
         var maximumDepth: Int {
-            self.options[].maximumRecursionDepth
+            self.options.pointer.pointee.maximumRecursionDepth
         }
 
         /// Whether a repeated key in one JSON object is refused
@@ -82,7 +141,7 @@ extension JSONParserDecoder {
         @inlinable
         @inline(__always)
         var rejectsDuplicateKeys: Bool {
-            self.options[].rejectsDuplicateKeys
+            self.options.pointer.pointee.rejectsDuplicateKeys
         }
 
         @usableFromInline
@@ -892,7 +951,6 @@ extension JSONParserDecoder {
         @_lifetime(self: copy self)
         mutating func copyRelevantState(from state: ParserState) {
             self.reader.readOffset = state.reader.readOffset
-            self.currentTopCodingPathNode = state.currentTopCodingPathNode
             self.depth = state.depth
         }
         
@@ -1416,7 +1474,7 @@ extension JSONParserDecoder {
         internal mutating func _decodeNonConformingFloatKind(expectedTypeDescription: StaticString) throws(CodingError.Decoding) -> UInt8 {
             reader.moveReaderIndex(forwardBy: 1) // consume opening '"'
             let str = try decodeStringValueDecoding()
-            if case .convertFromString(let positiveInfinity, let negativeInfinity, let nan) = self.options[].nonConformingFloatDecodingStrategy {
+            if case .convertFromString(let positiveInfinity, let negativeInfinity, let nan) = self.options.pointer.pointee.nonConformingFloatDecodingStrategy {
                 switch str {
                 case positiveInfinity: return 0
                 case negativeInfinity: return 1

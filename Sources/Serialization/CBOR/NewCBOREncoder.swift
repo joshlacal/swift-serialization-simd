@@ -30,21 +30,84 @@ import WASILibc
 
 @available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
 extension NewCBOREncoder {
+    @usableFromInline
+    @frozen
+    internal struct _Session: ~Copyable {
+        @usableFromInline let box: UnsafeMutablePointer<_RawEncoderTLSBox>
+        @usableFromInline let statePtr: UnsafeMutablePointer<CBORDirectEncoder.State>
+        @usableFromInline let isTemporary: Bool
+
+        @usableFromInline
+        @inline(__always)
+        init(
+            box: UnsafeMutablePointer<_RawEncoderTLSBox>,
+            statePtr: UnsafeMutablePointer<CBORDirectEncoder.State>,
+            isTemporary: Bool
+        ) {
+            self.box = box
+            self.statePtr = statePtr
+            self.isTemporary = isTemporary
+        }
+
+        @usableFromInline
+        @inline(never)
+        mutating func finish() -> GrowableEncodingBytes {
+            var bytes = GrowableEncodingBytes()
+            swap(&bytes, &statePtr.pointee.data)
+            bytes._releaseIfEmpty()
+            return bytes
+        }
+
+        @inlinable
+        @inline(__always)
+        func _endScope() {}
+
+        deinit {
+            let newCapBytes = statePtr.pointee.codingPathCapacity &* MemoryLayout<CBORDirectEncoder.CodingPathNode>.stride
+            box.pointee.nodesRaw = UnsafeMutableRawPointer(statePtr.pointee.codingPathNodes)
+            box.pointee.nodesByteCapacity = newCapBytes
+            statePtr.deinitialize(count: 1)
+            _EncoderTLSPool.release(box, isTemporary: isTemporary)
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    internal static func _beginSession(options: Options, useScratch512: Bool) -> _Session {
+        let (box, isTemp) = _EncoderTLSPool.acquireCBOR()
+        assert(MemoryLayout<CBORDirectEncoder.State>.size <= _RawEncoderTLSBox.stateSlabBytes)
+        let nodeCap = Swift.max(1, box.pointee.nodesByteCapacity / MemoryLayout<CBORDirectEncoder.CodingPathNode>.stride)
+        let nodes = box.pointee.nodesRaw.assumingMemoryBound(to: CBORDirectEncoder.CodingPathNode.self)
+        nodes[0] = .root
+        let statePtr = box.pointee.stateRaw.assumingMemoryBound(to: CBORDirectEncoder.State.self)
+        if useScratch512 && options.initialCapacity <= _RawEncoderTLSBox.scratchBytes {
+            statePtr.initialize(to: CBORDirectEncoder.State(
+                options: options,
+                codingPathNodes: nodes,
+                codingPathCapacity: nodeCap,
+                ownsCodingPathNodes: false,
+                stackBuffer: box.pointee.scratch512,
+                stackCapacity: _RawEncoderTLSBox.scratchBytes
+            ))
+        } else {
+            statePtr.initialize(to: CBORDirectEncoder.State(
+                options: options,
+                codingPathNodes: nodes,
+                codingPathCapacity: nodeCap,
+                ownsCodingPathNodes: false
+            ))
+        }
+        return _Session(box: box, statePtr: statePtr, isTemporary: isTemp)
+    }
+
     @_disfavoredOverload
     @inlinable
     public func encode(_ value: borrowing some CBOREncodable & ~Copyable) throws(CodingError.Encoding) -> GrowableEncodingBytes {
-        var opts = self.options
-        var rootNode = CBORDirectEncoder.CodingPathNode.root
-        return try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-            try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                var state = CBORDirectEncoder.State(optionsPtr: optsPtr, topCodingPathNode: rootPtr)
-                try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                    var inner = CBORDirectEncoder(statePtr: statePtr)
-                    try value.encode(to: &inner)
-                }
-                return state.takeBytes()
-            }
-        }
+        var session = Self._beginSession(options: self.options, useScratch512: false)
+        defer { session._endScope() }
+        var inner = CBORDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        return session.finish()
     }
 
     @inlinable
@@ -58,18 +121,11 @@ extension NewCBOREncoder {
     @_disfavoredOverload
     @inlinable
     public func encode(_ value: borrowing some CommonEncodable & ~Copyable) throws(CodingError.Encoding) -> GrowableEncodingBytes {
-        var opts = self.options
-        var rootNode = CBORDirectEncoder.CodingPathNode.root
-        return try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-            try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                var state = CBORDirectEncoder.State(optionsPtr: optsPtr, topCodingPathNode: rootPtr)
-                try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                    var inner = CBORDirectEncoder(statePtr: statePtr)
-                    try value.encode(to: &inner)
-                }
-                return state.takeBytes()
-            }
-        }
+        var session = Self._beginSession(options: self.options, useScratch512: false)
+        defer { session._endScope() }
+        var inner = CBORDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        return session.finish()
     }
 
     @inlinable
@@ -77,29 +133,11 @@ extension NewCBOREncoder {
         _ value: borrowing some CBOREncodable & ~Copyable,
         _ resultSpanClosure: (RawSpan) throws(CodingError.Encoding) -> T
     ) throws(CodingError.Encoding) -> T {
-        if _fastPath(self.options.initialCapacity <= 512) {
-            return try withUnsafeTemporaryAllocation(byteCount: 512, alignment: 16) { rawBuf throws(CodingError.Encoding) in
-                var opts = self.options
-                var rootNode = CBORDirectEncoder.CodingPathNode.root
-                return try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-                    try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                        var state = CBORDirectEncoder.State(
-                            optionsPtr: optsPtr,
-                            topCodingPathNode: rootPtr,
-                            stackBuffer: rawBuf.baseAddress.unsafelyUnwrapped,
-                            stackCapacity: 512
-                        )
-                        try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                            var inner = CBORDirectEncoder(statePtr: statePtr)
-                            try value.encode(to: &inner)
-                        }
-                        let bytes = state.takeBytes()
-                        return try resultSpanClosure(bytes.span.bytes)
-                    }
-                }
-            }
-        }
-        let bytes: GrowableEncodingBytes = try self.encode(value)
+        var session = Self._beginSession(options: self.options, useScratch512: true)
+        defer { session._endScope() }
+        var inner = CBORDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        let bytes = session.finish()
         return try resultSpanClosure(bytes.span.bytes)
     }
 
@@ -119,29 +157,11 @@ extension NewCBOREncoder {
         _ value: borrowing some CommonEncodable & ~Copyable,
         _ resultSpanClosure: (RawSpan) throws(CodingError.Encoding) -> T
     ) throws(CodingError.Encoding) -> T {
-        if _fastPath(self.options.initialCapacity <= 512) {
-            return try withUnsafeTemporaryAllocation(byteCount: 512, alignment: 16) { rawBuf throws(CodingError.Encoding) in
-                var opts = self.options
-                var rootNode = CBORDirectEncoder.CodingPathNode.root
-                return try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-                    try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                        var state = CBORDirectEncoder.State(
-                            optionsPtr: optsPtr,
-                            topCodingPathNode: rootPtr,
-                            stackBuffer: rawBuf.baseAddress.unsafelyUnwrapped,
-                            stackCapacity: 512
-                        )
-                        try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                            var inner = CBORDirectEncoder(statePtr: statePtr)
-                            try value.encode(to: &inner)
-                        }
-                        let bytes = state.takeBytes()
-                        return try resultSpanClosure(bytes.span.bytes)
-                    }
-                }
-            }
-        }
-        let bytes: GrowableEncodingBytes = try self.encode(value)
+        var session = Self._beginSession(options: self.options, useScratch512: true)
+        defer { session._endScope() }
+        var inner = CBORDirectEncoder(statePtr: session.statePtr)
+        try value.encode(to: &inner)
+        let bytes = session.finish()
         return try resultSpanClosure(bytes.span.bytes)
     }
 
@@ -149,18 +169,11 @@ extension NewCBOREncoder {
     public func withEncoder(
         _ closure: (inout CBORDirectEncoder) throws(CodingError.Encoding) -> Void
     ) throws(CodingError.Encoding) -> GrowableEncodingBytes {
-        var opts = self.options
-        var rootNode = CBORDirectEncoder.CodingPathNode.root
-        return try withUnsafePointer(to: &opts) { optsPtr throws(CodingError.Encoding) in
-            try withUnsafeMutablePointer(to: &rootNode) { rootPtr throws(CodingError.Encoding) in
-                var state = CBORDirectEncoder.State(optionsPtr: optsPtr, topCodingPathNode: rootPtr)
-                try withUnsafeMutablePointer(to: &state) { statePtr throws(CodingError.Encoding) in
-                    var inner = CBORDirectEncoder(statePtr: statePtr)
-                    try closure(&inner)
-                }
-                return state.takeBytes()
-            }
-        }
+        var session = Self._beginSession(options: self.options, useScratch512: false)
+        defer { session._endScope() }
+        var inner = CBORDirectEncoder(statePtr: session.statePtr)
+        try closure(&inner)
+        return session.finish()
     }
 
 #if !hasFeature(Embedded)
@@ -225,7 +238,7 @@ public struct CBORDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
 
     @inlinable
     public var codingPath: CodingPath {
-        state.currentTopCodingPathNode.pointee.path
+        state._buildCodingPath()
     }
 
     // MARK: - Wire Primitive Helpers
@@ -837,6 +850,282 @@ public struct CBORDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
         try body(&self)
     }
 
+    // MARK: - Dynamic Raw-Map Canonicalizer (Zero-Closure `extraFields` Slow Path)
+
+    /// Begins a CBOR map whose final entry count and canonical key ordering are resolved dynamically
+    /// by `_endDynamicCanonicalMap(headerOffset:)`. Reserves a 1-byte header slot at `headerOffset`
+    /// initialized to `0xA0` and increments recursion depth.
+    @inline(never)
+    @_optimize(size)
+    @_lifetime(self: copy self)
+    public mutating func _beginDynamicCanonicalMap(
+        estimatedCapacity: Int = 0
+    ) throws(CodingError.Encoding) -> Int {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("map")
+        }
+        let headerOffset = state.data._count
+        let payloadHint = Swift.min(Swift.max(0, estimatedCapacity), 1 << 24)
+        state.data.reserveCapacity(headerOffset &+ 1 &+ payloadHint)
+        state.data._pointer!.storeBytes(of: 0xA0, toByteOffset: headerOffset, as: UInt8.self)
+        state.data._count = headerOffset &+ 1
+        state.depth &+= 1
+        return headerOffset
+    }
+
+    /// Rolls back a dynamic map started at `headerOffset` when an error is thrown before
+    /// `_endDynamicCanonicalMap(headerOffset:)` is called.
+    @inline(never)
+    @_optimize(size)
+    @_lifetime(self: copy self)
+    public mutating func _abortDynamicCanonicalMap(headerOffset: Int) {
+        if state.depth > 0 {
+            state.depth &-= 1
+        }
+        if headerOffset >= 0 && headerOffset <= state.data._count {
+            state.data._count = headerOffset
+        }
+    }
+
+    /// Encodes a dynamic `(key, value)` entry inside an open dynamic map, tracking `key` on `codingPath`
+    /// while `value` encodes and rolling back partial bytes if `value.encode` throws.
+    #if hasFeature(Embedded)
+    @inlinable
+    #endif
+    @inline(never)
+    @_optimize(size)
+    @_lifetime(self: copy self)
+    public mutating func _encodeDynamicMapEntry<T: CBOREncodable & ~Copyable>(
+        key: borrowing String,
+        value: borrowing T
+    ) throws(CodingError.Encoding) {
+        let entryStart = state.data._count
+        try encodeString(key)
+        let keyEnd = state.data._count
+        let b0 = state.data.bytes._loadByteUnchecked(entryStart)
+        let info = b0 & 0x1F
+        let hdrLen = info < 24 ? 1 : (info == 24 ? 2 : (info == 25 ? 3 : (info == 26 ? 5 : 9)))
+        let keyPayloadStart = entryStart &+ hdrLen
+        let keyPayloadLen = keyEnd &- keyPayloadStart
+
+        let savedPathCount = state.codingPathCount
+        let dictNodeIdx = state._pushDictionaryCodingPathNode()
+        state._setCodingPathDataKey(at: dictNodeIdx, offset: keyPayloadStart, count: keyPayloadLen)
+        do throws(CodingError.Encoding) {
+            try value.encode(to: &self)
+            state._popCodingPathNodes(to: savedPathCount)
+        } catch {
+            state._popCodingPathNodes(to: savedPathCount)
+            state.data._count = entryStart
+            throw error
+        }
+    }
+
+    /// Finalizes a dynamic map started at `headerOffset`: decrements recursion depth, scans the
+    /// alternating `(key, value)` CBOR items emitted after `headerOffset + 1`, sorts/dedupes in
+    /// canonical `(keyLen, keyBytes)` order when `options.profile == .dagCBOR` (including non-ASCII
+    /// Unicode canonical collision checks), and writes the final major-5 map header.
+    /// On any validation, duplicate, or collision error, rolls back `data._count = headerOffset`.
+    @inline(never)
+    @_optimize(size)
+    @_lifetime(self: copy self)
+    public mutating func _endDynamicCanonicalMap(
+        headerOffset: Int
+    ) throws(CodingError.Encoding) {
+        guard headerOffset >= 0, headerOffset < state.data._count, state.depth > 0 else {
+            throw CodingError.invalidEncodedValue(
+                valueDescription: "invalid dynamic map headerOffset",
+                at: self.codingPath
+            )
+        }
+        state.depth &-= 1
+        let bodyStart = headerOffset &+ 1
+        let bodyEnd = state.data._count
+        if bodyStart == bodyEnd {
+            Self._finalizeContainerHeader(
+                major: 5,
+                actualCount: 0,
+                headerOffset: headerOffset,
+                reservedHeaderLen: 1,
+                data: &state.data
+            )
+            return
+        }
+
+        let isDAG = (state.options.profile == .dagCBOR)
+        let currentPath = self.codingPath
+        do throws(CodingError.Encoding) {
+            guard let rawBase = state.data._pointer else {
+                throw CodingError.invalidEncodedValue(valueDescription: "unallocated map buffer", at: currentPath)
+            }
+            let base = rawBase.assumingMemoryBound(to: UInt8.self)
+            var entries: [DictionaryEncoder._MapEntry] = []
+            if isDAG {
+                entries.reserveCapacity(16)
+            }
+            var sawNonASCII = false
+            var entryCount = 0
+            var offset = bodyStart
+
+            let rfcSkipOpts = NewCBORDecoder.Options(
+                profile: .rfc8949,
+                disallowFloats: false,
+                tagPolicy: .any,
+                requireSigned64BitIntegers: false,
+                safe53BitIntegersOnly: false,
+                maximumRecursionDepth: Swift.max(1, state.options.maximumRecursionDepth &- state.depth),
+                maximumNodeCount: .max,
+                maximumContainerElements: .max
+            )
+
+            func skipOneItem(from start: Int) throws(CodingError.Encoding) -> Int {
+                do throws(CBORError) {
+                    return try _CBORWireValidator.skipValidatedItem(base: base, start: start, end: bodyEnd)
+                } catch {
+                    if !isDAG, case .indefiniteLengthNotAllowed = error {
+                        var nodes = Int.max
+                        do throws(CBORError) {
+                            return try _CBORWireValidator.validateAndSkipItem(
+                                base: base,
+                                start: start,
+                                end: bodyEnd,
+                                initialDepth: 0,
+                                nodesRemaining: &nodes,
+                                options: rfcSkipOpts,
+                                allowSkippedFiniteFloat64: true
+                            )
+                        } catch {
+                            throw CodingError.invalidEncodedValue(
+                                valueDescription: "malformed dynamic map item",
+                                at: currentPath,
+                                debugDescription: error.at(currentPath).debugDescription
+                            )
+                        }
+                    }
+                    throw CodingError.invalidEncodedValue(
+                        valueDescription: "malformed dynamic map item",
+                        at: currentPath,
+                        debugDescription: error.at(currentPath).debugDescription
+                    )
+                }
+            }
+
+            while offset < bodyEnd {
+                let entryStart = offset
+                var keyPayloadStart = entryStart
+                var keyPayloadLen = 0
+                var keyIsASCII = true
+
+                if isDAG {
+                    let initial = base[offset]
+                    let major = initial &>> 5
+                    guard major == 3 else {
+                        throw CodingError.invalidEncodedValue(
+                            valueDescription: "non-text map key",
+                            at: currentPath,
+                            debugDescription: "DAG-CBOR map keys must be text strings"
+                        )
+                    }
+                    let info = initial & 0x1F
+                    guard info != 31 else {
+                        throw CodingError.invalidEncodedValue(
+                            valueDescription: "indefinite-length map key",
+                            at: currentPath,
+                            debugDescription: "DAG-CBOR map keys must be definite-length text strings"
+                        )
+                    }
+                    offset &+= 1
+                    let keyLen64: UInt64
+                    do throws(CBORError) {
+                        keyLen64 = try _CBORWireValidator.readArgument(
+                            info: info,
+                            base: base,
+                            offset: &offset,
+                            end: bodyEnd,
+                            requireCanonical: true
+                        )
+                    } catch {
+                        throw CodingError.invalidEncodedValue(
+                            valueDescription: "invalid map key header",
+                            at: currentPath,
+                            debugDescription: error.at(currentPath).debugDescription
+                        )
+                    }
+                    guard keyLen64 <= UInt64(bodyEnd &- offset) else {
+                        throw CodingError.invalidEncodedValue(
+                            valueDescription: "truncated map key",
+                            at: currentPath
+                        )
+                    }
+                    keyPayloadStart = offset
+                    keyPayloadLen = Int(keyLen64)
+                    let keyEnd = keyPayloadStart &+ keyPayloadLen
+                    let (validUTF8, isASCII) = _CBORWireValidator.validateUTF8(
+                        base: base,
+                        start: keyPayloadStart,
+                        end: keyEnd
+                    )
+                    guard validUTF8 else {
+                        throw CodingError.invalidEncodedValue(
+                            valueDescription: "invalid UTF-8 map key",
+                            at: currentPath
+                        )
+                    }
+                    keyIsASCII = isASCII
+                    if !isASCII {
+                        sawNonASCII = true
+                    }
+                    offset = keyEnd
+                } else {
+                    offset = try skipOneItem(from: offset)
+                }
+
+                guard offset < bodyEnd else {
+                    throw CodingError.invalidEncodedValue(
+                        valueDescription: "odd map items",
+                        at: currentPath,
+                        debugDescription: "Dynamic CBOR map ended after a key without a corresponding value"
+                    )
+                }
+                offset = try skipOneItem(from: offset)
+
+                let entryEnd = offset
+                entryCount &+= 1
+                if isDAG {
+                    entries.append(DictionaryEncoder._MapEntry(
+                        entryStart: entryStart,
+                        entryEnd: entryEnd,
+                        keyPayloadStart: keyPayloadStart,
+                        keyPayloadLen: keyPayloadLen,
+                        isASCII: keyIsASCII
+                    ))
+                }
+            }
+
+            if isDAG && entryCount > 1 {
+                try Self._canonicalizeMapEntries(
+                    entries: &entries,
+                    sawNonASCII: sawNonASCII,
+                    headerOffset: headerOffset,
+                    reservedHeaderLen: 1,
+                    data: &state.data,
+                    codingPath: currentPath
+                )
+            } else {
+                Self._finalizeContainerHeader(
+                    major: 5,
+                    actualCount: entryCount,
+                    headerOffset: headerOffset,
+                    reservedHeaderLen: 1,
+                    data: &state.data
+                )
+            }
+        } catch {
+            state.data._count = headerOffset
+            throw error
+        }
+    }
+
     /// Appends compile-time pre-framed CBOR bytes (such as a `[major3Header || keyUTF8]` key
     /// or a static `"$type"` key+value pair) directly into the output buffer.
     @inlinable
@@ -1029,12 +1318,19 @@ public struct CBORDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
 
     // MARK: - Arrays
 
-    @inlinable
+    @usableFromInline
+    @frozen
+    internal struct _ArrayFrame {
+        @usableFromInline let headerOffset: Int
+        @usableFromInline let reservedHeaderLen: Int
+        @usableFromInline let savedPathCount: Int
+        @usableFromInline let arrayNodeIndex: Int
+    }
+
+    @usableFromInline
+    @inline(never)
     @_lifetime(self: copy self)
-    public mutating func encodeArray(
-        elementCount: Int?,
-        _ closure: (inout ArrayEncoder) throws(CodingError.Encoding) -> Void
-    ) throws(CodingError.Encoding) {
+    internal mutating func _beginArrayFrame(elementCount: Int?) throws(CodingError.Encoding) -> _ArrayFrame {
         guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
             throw _tooManyNestedError("array")
         }
@@ -1047,38 +1343,57 @@ public struct CBORDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
         }
         state.data.reserveCapacity(headerOffset &+ reservedHeaderLen)
         state.data._count = headerOffset &+ reservedHeaderLen
+        let savedPathCount = state.codingPathCount
+        let arrayNodeIndex = state._pushArrayCodingPathNode()
+        state.depth &+= 1
+        return _ArrayFrame(
+            headerOffset: headerOffset,
+            reservedHeaderLen: reservedHeaderLen,
+            savedPathCount: savedPathCount,
+            arrayNodeIndex: arrayNodeIndex
+        )
+    }
 
-        let savedParent = state.currentTopCodingPathNode
-        var arrayNode = CodingPathNode.array(-1, parent: savedParent)
-        let statePtr = self.statePtr
-        try withUnsafeMutablePointer(to: &arrayNode) { nodePtr throws(CodingError.Encoding) in
-            statePtr.pointee.depth &+= 1
-            var encoder = ArrayEncoder(statePtr: statePtr, codingPathNode: nodePtr)
-            do throws(CodingError.Encoding) {
-                try closure(&encoder)
-            } catch {
-                if encoder.hasPushedCodingPathNode {
-                    statePtr.pointee.currentTopCodingPathNode = savedParent
-                }
-                statePtr.pointee.depth &-= 1
-                // Drop the unwritten header slot and any partial elements, so a caller that
-                // catches this error never leaves uninitialized bytes in the output.
-                statePtr.pointee.data._count = headerOffset
-                throw error
-            }
-            let actualCount = encoder.elementIndex &+ 1
-            if encoder.hasPushedCodingPathNode {
-                statePtr.pointee.currentTopCodingPathNode = savedParent
-            }
-            statePtr.pointee.depth &-= 1
-            Self._finalizeContainerHeader(
-                major: 4,
-                actualCount: actualCount,
-                headerOffset: headerOffset,
-                reservedHeaderLen: reservedHeaderLen,
-                data: &statePtr.pointee.data
-            )
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _abortArrayFrame(_ frame: _ArrayFrame) {
+        state._popCodingPathNodes(to: frame.savedPathCount)
+        state.depth &-= 1
+        state.data._count = frame.headerOffset
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _endArrayFrame(_ frame: _ArrayFrame, elementIndex: Int) {
+        let actualCount = elementIndex &+ 1
+        state._popCodingPathNodes(to: frame.savedPathCount)
+        state.depth &-= 1
+        Self._finalizeContainerHeader(
+            major: 4,
+            actualCount: actualCount,
+            headerOffset: frame.headerOffset,
+            reservedHeaderLen: frame.reservedHeaderLen,
+            data: &state.data
+        )
+    }
+
+    @inlinable
+    @_lifetime(self: copy self)
+    public mutating func encodeArray(
+        elementCount: Int?,
+        _ closure: (inout ArrayEncoder) throws(CodingError.Encoding) -> Void
+    ) throws(CodingError.Encoding) {
+        let frame = try _beginArrayFrame(elementCount: elementCount)
+        var encoder = ArrayEncoder(statePtr: self.statePtr, codingPathIndex: frame.arrayNodeIndex)
+        do throws(CodingError.Encoding) {
+            try closure(&encoder)
+        } catch {
+            _abortArrayFrame(frame)
+            throw error
         }
+        _endArrayFrame(frame, elementIndex: encoder.elementIndex)
     }
 
     @usableFromInline
@@ -1086,6 +1401,148 @@ public struct CBORDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
     @_lifetime(self: copy self)
     internal mutating func _encodeArrayOutlined(_ closure: (inout ArrayEncoder) throws(CodingError.Encoding) -> Void) throws(CodingError.Encoding) {
         try encodeArray(elementCount: nil, closure)
+    }
+
+    // Fast scalar primitive span writers for `[String]`, `[Int]`, `[Int64]`, `[UInt64]`, `[Int32]`, `[UInt32]`, `[Bool]`
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _encodeStringSpan(_ span: Span<String>) throws(CodingError.Encoding) {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
+        }
+        let count = span.count
+        let hdrLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        let est = count <= 262_144 ? (count &* 12) : 3_145_728
+        state.data.reserveCapacity(state.data._count &+ hdrLen &+ est)
+        Self._writeHeaderReserved(major: 4, argument: UInt64(bitPattern: Int64(count)), to: &state.data)
+        for i in span.indices {
+            try encodeString(span[i])
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _encodeIntSpan(_ span: Span<Int>) throws(CodingError.Encoding) {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
+        }
+        let headerOffset = state.data._count
+        let count = span.count
+        let hdrLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        let est = count <= 524_288 ? (count &* 5) : 2_621_440
+        state.data.reserveCapacity(headerOffset &+ hdrLen &+ est)
+        Self._writeHeaderReserved(major: 4, argument: UInt64(bitPattern: Int64(count)), to: &state.data)
+        do throws(CodingError.Encoding) {
+            for i in span.indices {
+                try _encodeSigned64(Int64(span[i]))
+            }
+        } catch {
+            state.data._count = headerOffset
+            throw error
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _encodeInt64Span(_ span: Span<Int64>) throws(CodingError.Encoding) {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
+        }
+        let headerOffset = state.data._count
+        let count = span.count
+        let hdrLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        let est = count <= 524_288 ? (count &* 5) : 2_621_440
+        state.data.reserveCapacity(headerOffset &+ hdrLen &+ est)
+        Self._writeHeaderReserved(major: 4, argument: UInt64(bitPattern: Int64(count)), to: &state.data)
+        do throws(CodingError.Encoding) {
+            for i in span.indices {
+                try _encodeSigned64(span[i])
+            }
+        } catch {
+            state.data._count = headerOffset
+            throw error
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _encodeInt32Span(_ span: Span<Int32>) throws(CodingError.Encoding) {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
+        }
+        let count = span.count
+        let hdrLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        let est = count <= 524_288 ? (count &* 5) : 2_621_440
+        state.data.reserveCapacity(state.data._count &+ hdrLen &+ est)
+        Self._writeHeaderReserved(major: 4, argument: UInt64(bitPattern: Int64(count)), to: &state.data)
+        for i in span.indices {
+            let v = Int64(span[i])
+            if v >= 0 {
+                Self._writeHeader(major: 0, argument: UInt64(bitPattern: v), to: &state.data)
+            } else {
+                Self._writeHeader(major: 1, argument: ~UInt64(bitPattern: v), to: &state.data)
+            }
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _encodeUInt64Span(_ span: Span<UInt64>) throws(CodingError.Encoding) {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
+        }
+        let headerOffset = state.data._count
+        let count = span.count
+        let hdrLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        let est = count <= 524_288 ? (count &* 5) : 2_621_440
+        state.data.reserveCapacity(headerOffset &+ hdrLen &+ est)
+        Self._writeHeaderReserved(major: 4, argument: UInt64(bitPattern: Int64(count)), to: &state.data)
+        do throws(CodingError.Encoding) {
+            for i in span.indices {
+                try _encodeUnsigned64(span[i])
+            }
+        } catch {
+            state.data._count = headerOffset
+            throw error
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _encodeUInt32Span(_ span: Span<UInt32>) throws(CodingError.Encoding) {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
+        }
+        let count = span.count
+        let hdrLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        let est = count <= 524_288 ? (count &* 5) : 2_621_440
+        state.data.reserveCapacity(state.data._count &+ hdrLen &+ est)
+        Self._writeHeaderReserved(major: 4, argument: UInt64(bitPattern: Int64(count)), to: &state.data)
+        for i in span.indices {
+            Self._writeHeader(major: 0, argument: UInt64(span[i]), to: &state.data)
+        }
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _encodeBoolSpan(_ span: Span<Bool>) throws(CodingError.Encoding) {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("array")
+        }
+        let count = span.count
+        let hdrLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        state.data.reserveCapacity(state.data._count &+ hdrLen &+ count)
+        Self._writeHeaderReserved(major: 4, argument: UInt64(bitPattern: Int64(count)), to: &state.data)
+        for i in span.indices {
+            state.data._appendUnchecked(span[i] ? 0xF5 : 0xF4)
+        }
     }
 
     @inlinable
@@ -1136,6 +1593,86 @@ public struct CBORDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
 
     // MARK: - Maps / Dictionaries / Struct Fields
 
+    @usableFromInline
+    @frozen
+    internal struct _DictionaryFrame {
+        @usableFromInline let headerOffset: Int
+        @usableFromInline let reservedHeaderLen: Int
+        @usableFromInline let savedPathCount: Int
+        @usableFromInline let sortKeys: Bool
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _beginDictionaryFrame(elementCount: Int?) throws(CodingError.Encoding) -> _DictionaryFrame {
+        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
+            throw _tooManyNestedError("dictionary")
+        }
+        let headerOffset = state.data._count
+        let reservedHeaderLen: Int
+        if let count = elementCount, count >= 0 {
+            reservedHeaderLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
+        } else {
+            reservedHeaderLen = 1
+        }
+        state.data.reserveCapacity(headerOffset &+ reservedHeaderLen)
+        state.data._count = headerOffset &+ reservedHeaderLen
+        let savedPathCount = state.codingPathCount
+        _ = state._pushDictionaryCodingPathNode()
+        state.depth &+= 1
+        return _DictionaryFrame(
+            headerOffset: headerOffset,
+            reservedHeaderLen: reservedHeaderLen,
+            savedPathCount: savedPathCount,
+            sortKeys: state.options.profile == .dagCBOR
+        )
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _abortDictionaryFrame(_ frame: _DictionaryFrame) {
+        state.depth &-= 1
+        state._popCodingPathNodes(to: frame.savedPathCount)
+        state.data._count = frame.headerOffset
+    }
+
+    @usableFromInline
+    @inline(never)
+    @_lifetime(self: copy self)
+    internal mutating func _endDictionaryFrame(
+        _ frame: _DictionaryFrame,
+        encoder: inout DictionaryEncoder
+    ) throws(CodingError.Encoding) {
+        state.depth &-= 1
+        state._popCodingPathNodes(to: frame.savedPathCount)
+        let actualCount = encoder.entryCount
+        if frame.sortKeys && actualCount > 1 {
+            do throws(CodingError.Encoding) {
+                try Self._canonicalizeMapEntries(
+                    entries: &encoder.entries,
+                    sawNonASCII: encoder.sawNonASCIIKey,
+                    headerOffset: frame.headerOffset,
+                    reservedHeaderLen: frame.reservedHeaderLen,
+                    data: &state.data,
+                    codingPath: self.codingPath
+                )
+            } catch {
+                state.data._count = frame.headerOffset
+                throw error
+            }
+        } else {
+            Self._finalizeContainerHeader(
+                major: 5,
+                actualCount: actualCount,
+                headerOffset: frame.headerOffset,
+                reservedHeaderLen: frame.reservedHeaderLen,
+                data: &state.data
+            )
+        }
+    }
+
     @inlinable
     @_lifetime(self: copy self)
     public mutating func encodeStructFields(
@@ -1151,65 +1688,15 @@ public struct CBORDirectEncoder: CommonEncoder, ~Copyable, ~Escapable {
         elementCount: Int?,
         _ closure: (inout DictionaryEncoder) throws(CodingError.Encoding) -> Void
     ) throws(CodingError.Encoding) {
-        guard _fastPath(state.depth < state.options.maximumRecursionDepth) else {
-            throw _tooManyNestedError("dictionary")
+        let frame = try _beginDictionaryFrame(elementCount: elementCount)
+        var encoder = DictionaryEncoder(statePtr: self.statePtr, trackCanonicalEntries: frame.sortKeys)
+        do throws(CodingError.Encoding) {
+            try closure(&encoder)
+        } catch {
+            _abortDictionaryFrame(frame)
+            throw error
         }
-        let headerOffset = state.data._count
-        let reservedHeaderLen: Int
-        if let count = elementCount, count >= 0 {
-            reservedHeaderLen = Self._headerByteLength(for: UInt64(bitPattern: Int64(count)))
-        } else {
-            reservedHeaderLen = 1
-        }
-        state.data.reserveCapacity(headerOffset &+ reservedHeaderLen)
-        state.data._count = headerOffset &+ reservedHeaderLen
-
-        let savedParent = state.currentTopCodingPathNode
-        var dictionaryNode = CodingPathNode.emptyDictionary(parent: savedParent)
-        let statePtr = self.statePtr
-        let sortKeys = (state.options.profile == .dagCBOR)
-        try withUnsafeMutablePointer(to: &dictionaryNode) { nodePtr throws(CodingError.Encoding) in
-            statePtr.pointee.currentTopCodingPathNode = nodePtr
-            statePtr.pointee.depth &+= 1
-            var encoder = DictionaryEncoder(statePtr: statePtr, trackCanonicalEntries: sortKeys)
-            do throws(CodingError.Encoding) {
-                try closure(&encoder)
-            } catch {
-                statePtr.pointee.depth &-= 1
-                statePtr.pointee.currentTopCodingPathNode = savedParent
-                // Drop the unwritten header slot and any partial entries (see encodeArray).
-                statePtr.pointee.data._count = headerOffset
-                throw error
-            }
-            statePtr.pointee.depth &-= 1
-            statePtr.pointee.currentTopCodingPathNode = savedParent
-            let actualCount = encoder.entryCount
-            if sortKeys && actualCount > 1 {
-                do throws(CodingError.Encoding) {
-                    try Self._canonicalizeMapEntries(
-                        entries: &encoder.entries,
-                        sawNonASCII: encoder.sawNonASCIIKey,
-                        headerOffset: headerOffset,
-                        reservedHeaderLen: reservedHeaderLen,
-                        data: &statePtr.pointee.data,
-                        codingPath: self.codingPath
-                    )
-                } catch {
-                    // A refused map (duplicate or colliding keys) must not leave its unwritten
-                    // header slot behind for a caller that catches the error.
-                    statePtr.pointee.data._count = headerOffset
-                    throw error
-                }
-            } else {
-                Self._finalizeContainerHeader(
-                    major: 5,
-                    actualCount: actualCount,
-                    headerOffset: headerOffset,
-                    reservedHeaderLen: reservedHeaderLen,
-                    data: &statePtr.pointee.data
-                )
-            }
-        }
+        try _endDictionaryFrame(frame, encoder: &encoder)
     }
 
     @usableFromInline
@@ -1586,39 +2073,180 @@ extension CBORDirectEncoder {
     @frozen
     @usableFromInline
     struct State: ~Copyable {
-        @usableFromInline let optionsPtr: UnsafePointer<Options>
+        @usableFromInline var options: Options
         @usableFromInline var data: GrowableEncodingBytes
         @usableFromInline var depth: Int
+        @usableFromInline var codingPathNodes: UnsafeMutablePointer<CodingPathNode>
+        @usableFromInline var codingPathCount: Int
+        @usableFromInline var codingPathCapacity: Int
+        @usableFromInline let ownsCodingPathNodes: Bool
         @usableFromInline var currentTopCodingPathNode: UnsafeMutablePointer<CodingPathNode>
 
-        @inlinable
-        var options: Options { optionsPtr.pointee }
-
-        @inlinable
-        init(optionsPtr: UnsafePointer<Options>, topCodingPathNode: UnsafeMutablePointer<CodingPathNode>) {
-            self.optionsPtr = optionsPtr
-            let cap = optionsPtr.pointee.initialCapacity
+        @usableFromInline
+        init(
+            options: Options,
+            codingPathNodes: UnsafeMutablePointer<CodingPathNode>,
+            codingPathCapacity: Int,
+            ownsCodingPathNodes: Bool
+        ) {
+            self.options = options
+            let cap = options.initialCapacity
             self.data = cap > 0 ? GrowableEncodingBytes(capacity: cap) : GrowableEncodingBytes()
             self.depth = 0
-            self.currentTopCodingPathNode = topCodingPathNode
+            self.codingPathNodes = codingPathNodes
+            self.codingPathCount = 1
+            self.codingPathCapacity = codingPathCapacity
+            self.ownsCodingPathNodes = ownsCodingPathNodes
+            self.currentTopCodingPathNode = codingPathNodes
         }
 
-        @inlinable
+        @usableFromInline
         init(
-            optionsPtr: UnsafePointer<Options>,
-            topCodingPathNode: UnsafeMutablePointer<CodingPathNode>,
+            options: Options,
+            codingPathNodes: UnsafeMutablePointer<CodingPathNode>,
+            codingPathCapacity: Int,
+            ownsCodingPathNodes: Bool,
             stackBuffer: UnsafeMutableRawPointer,
             stackCapacity: Int
         ) {
-            self.optionsPtr = optionsPtr
+            self.options = options
             self.data = GrowableEncodingBytes(_unsafeStackBuffer: stackBuffer, capacity: stackCapacity)
             self.depth = 0
-            self.currentTopCodingPathNode = topCodingPathNode
+            self.codingPathNodes = codingPathNodes
+            self.codingPathCount = 1
+            self.codingPathCapacity = codingPathCapacity
+            self.ownsCodingPathNodes = ownsCodingPathNodes
+            self.currentTopCodingPathNode = codingPathNodes
+        }
+
+        deinit {
+            if ownsCodingPathNodes {
+                codingPathNodes.deallocate()
+            }
+        }
+
+        @usableFromInline
+        @inline(never)
+        @_optimize(size)
+        mutating func _growCodingPathNodes() {
+            let newCap = Swift.max(codingPathCapacity &* 2, 32)
+            let newRaw = UnsafeMutableRawPointer.allocate(
+                byteCount: newCap &* MemoryLayout<CodingPathNode>.stride,
+                alignment: 16
+            )
+            let newNodes = newRaw.assumingMemoryBound(to: CodingPathNode.self)
+            newNodes.initialize(from: codingPathNodes, count: codingPathCount)
+            UnsafeMutableRawPointer(codingPathNodes).deallocate()
+            codingPathNodes = newNodes
+            codingPathCapacity = newCap
+            currentTopCodingPathNode = newNodes.advanced(by: codingPathCount &- 1)
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _pushDictionaryCodingPathNode() -> Int {
+            let idx = codingPathCount
+            if _slowPath(idx >= codingPathCapacity) {
+                _growCodingPathNodes()
+            }
+            let nodePtr = codingPathNodes.advanced(by: idx)
+            nodePtr.pointee = .emptyDictionary()
+            codingPathCount = idx &+ 1
+            currentTopCodingPathNode = nodePtr
+            return idx
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _pushArrayCodingPathNode() -> Int {
+            let idx = codingPathCount
+            if _slowPath(idx >= codingPathCapacity) {
+                _growCodingPathNodes()
+            }
+            let nodePtr = codingPathNodes.advanced(by: idx)
+            nodePtr.pointee = .array(-1)
+            codingPathCount = idx &+ 1
+            currentTopCodingPathNode = nodePtr
+            return idx
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _popCodingPathNodes(to savedCount: Int) {
+            codingPathCount = savedCount
+            currentTopCodingPathNode = codingPathNodes.advanced(by: savedCount &- 1)
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _setCodingPathArrayIndex(at nodeIdx: Int, _ elementIndex: Int) {
+            codingPathNodes[nodeIdx].index = elementIndex
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _setCodingPathDataKey(at nodeIdx: Int, offset: Int, count: Int) {
+            codingPathNodes[nodeIdx].setDataKey(offset: offset, count: count)
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _setTopDictionaryDataKey(offset: Int, count: Int) {
+            currentTopCodingPathNode.pointee.setDataKey(offset: offset, count: count)
+        }
+
+        @inlinable
+        @inline(__always)
+        mutating func _clearTopDictionaryKey() {
+            currentTopCodingPathNode.pointee.clearBorrowedDictionaryKey()
+        }
+
+        @usableFromInline
+        @inline(never)
+        @_optimize(size)
+        func _buildCodingPath() -> CodingPath {
+            guard codingPathCount > 1 else { return CodingPath([]) }
+            var components: [CodingPath.Component] = []
+            components.reserveCapacity(codingPathCount &- 1)
+            let dataPtr = data._pointer?.assumingMemoryBound(to: UInt8.self)
+            var i = 1
+            while i < codingPathCount {
+                let node = codingPathNodes[i]
+                switch node.kind {
+                case 1:
+                    if node.index != -1 {
+                        components.append(.index(node.index))
+                    }
+                case 2:
+                    break
+                case 4:
+                    let keyString: String
+                    if node.index > 0, let dataPtr, node.dataKeyOffset >= 0, node.dataKeyOffset &+ node.index <= data._count {
+                        let span = Span<UInt8>(_unsafeStart: dataPtr.advanced(by: node.dataKeyOffset), count: node.index)
+                        keyString = String(copying: UTF8Span(unchecked: span, isKnownASCII: false))
+                    } else {
+                        keyString = ""
+                    }
+                    components.append(.stringKey(keyString))
+                default:
+                    let keyString: String
+                    if let base = node.borrowedKeyBase, node.index > 0 {
+                        let span = Span<UInt8>(_unsafeStart: base, count: node.index)
+                        keyString = String(copying: UTF8Span(unchecked: span, isKnownASCII: false))
+                    } else {
+                        keyString = ""
+                    }
+                    components.append(.stringKey(keyString))
+                }
+                i &+= 1
+            }
+            return CodingPath(components)
         }
 
         @inlinable
         consuming func takeBytes() -> GrowableEncodingBytes {
-            var bytes = self.data
+            var bytes = GrowableEncodingBytes()
+            swap(&bytes, &self.data)
             bytes._releaseIfEmpty()
             return bytes
         }
@@ -1627,31 +2255,37 @@ extension CBORDirectEncoder {
     @frozen
     @usableFromInline
     struct CodingPathNode {
+        // Exactly 32 bytes (`_RawEncoderTLSBox.defaultNodesBytes = 32 * 32`).
         @usableFromInline var kind: Int
+        @usableFromInline var dataKeyOffset: Int
         @usableFromInline var index: Int
-        @usableFromInline var parent: UnsafeMutablePointer<CodingPathNode>?
         @usableFromInline var borrowedKeyBase: UnsafePointer<UInt8>?
 
         @usableFromInline
         @inline(__always)
-        internal init(kind: Int, index: Int, parent: UnsafeMutablePointer<CodingPathNode>?, borrowedKeyBase: UnsafePointer<UInt8>?) {
+        internal init(
+            kind: Int,
+            dataKeyOffset: Int = 0,
+            index: Int,
+            borrowedKeyBase: UnsafePointer<UInt8>?
+        ) {
             self.kind = kind
+            self.dataKeyOffset = dataKeyOffset
             self.index = index
-            self.parent = parent
             self.borrowedKeyBase = borrowedKeyBase
         }
 
         @inlinable @inline(__always)
-        static var root: Self { Self(kind: 0, index: 0, parent: nil, borrowedKeyBase: nil) }
+        static var root: Self { Self(kind: 0, index: 0, borrowedKeyBase: nil) }
 
         @inlinable @inline(__always)
-        static func array(_ index: Int, parent: UnsafeMutablePointer<CodingPathNode>) -> Self {
-            Self(kind: 1, index: index, parent: parent, borrowedKeyBase: nil)
+        static func array(_ index: Int) -> Self {
+            Self(kind: 1, index: index, borrowedKeyBase: nil)
         }
 
         @inlinable @inline(__always)
-        static func emptyDictionary(parent: UnsafeMutablePointer<CodingPathNode>) -> Self {
-            Self(kind: 2, index: 0, parent: parent, borrowedKeyBase: nil)
+        static func emptyDictionary() -> Self {
+            Self(kind: 2, index: 0, borrowedKeyBase: nil)
         }
 
         @inlinable @inline(__always)
@@ -1662,40 +2296,20 @@ extension CBORDirectEncoder {
         }
 
         @inlinable @inline(__always)
-        mutating func clearBorrowedDictionaryKey() {
-            self.kind = 2
-            self.index = 0
+        mutating func setDataKey(offset: Int, count: Int) {
+            self.kind = 4
+            self.dataKeyOffset = offset
+            self.index = count
             self.borrowedKeyBase = nil
         }
 
-        var pathComponents: [CodingPath.Component] {
-            switch kind {
-            case 0:
-                return []
-            case 1:
-                var components = parent.unsafelyUnwrapped.pointee.pathComponents
-                if index != -1 {
-                    components.append(.index(index))
-                }
-                return components
-            case 2:
-                return parent.unsafelyUnwrapped.pointee.pathComponents
-            default:
-                var components = parent.unsafelyUnwrapped.pointee.pathComponents
-                let keyString: String
-                if let borrowedKeyBase, index > 0 {
-                    let span = Span<UInt8>(_unsafeStart: borrowedKeyBase, count: index)
-                    keyString = String(copying: UTF8Span(unchecked: span, isKnownASCII: false))
-                } else {
-                    keyString = ""
-                }
-                components.append(.stringKey(keyString))
-                return components
-            }
+        @inlinable @inline(__always)
+        mutating func clearBorrowedDictionaryKey() {
+            self.kind = 2
+            self.dataKeyOffset = 0
+            self.index = 0
+            self.borrowedKeyBase = nil
         }
-
-        @usableFromInline
-        var path: CodingPath { .init(self.pathComponents) }
     }
 }
 
@@ -1708,29 +2322,29 @@ extension CBORDirectEncoder {
         public typealias ElementEncoder = CBORDirectEncoder
 
         @usableFromInline var innerEncoder: CBORDirectEncoder
-        @usableFromInline let codingPathNode: UnsafeMutablePointer<CodingPathNode>
+        @usableFromInline let codingPathIndex: Int
         @usableFromInline var elementIndex: Int = -1
-        @usableFromInline var hasPushedCodingPathNode: Bool = false
 
         @inlinable
         @_lifetime(immortal)
-        init(statePtr: UnsafeMutablePointer<State>, codingPathNode: UnsafeMutablePointer<CodingPathNode>) {
+        init(statePtr: UnsafeMutablePointer<State>, codingPathIndex: Int) {
             self.innerEncoder = CBORDirectEncoder(statePtr: statePtr)
-            self.codingPathNode = codingPathNode
+            self.codingPathIndex = codingPathIndex
         }
 
         @inlinable
-        public var codingPath: CodingPath { innerEncoder.codingPath }
+        public var codingPath: CodingPath {
+            if elementIndex >= 0 {
+                innerEncoder.statePtr.pointee._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+            }
+            return innerEncoder.codingPath
+        }
 
         @inlinable
         @_lifetime(self: copy self)
         public mutating func encodeElement(_ elementEncoder: (inout CBORDirectEncoder) throws(CodingError.Encoding) -> Void) throws(CodingError.Encoding) {
-            if _slowPath(!hasPushedCodingPathNode) {
-                innerEncoder.state.currentTopCodingPathNode = codingPathNode
-                hasPushedCodingPathNode = true
-            }
             elementIndex &+= 1
-            codingPathNode.pointee.index = elementIndex
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
             let elementStart = innerEncoder.state.data._count
             do throws(CodingError.Encoding) {
                 try elementEncoder(&innerEncoder)
@@ -1739,20 +2353,71 @@ extension CBORDirectEncoder {
                 // and do not count it.
                 innerEncoder.state.data._count = elementStart
                 elementIndex &-= 1
+                innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
                 throw error
             }
         }
 
         @inlinable @_lifetime(self: copy self)
-        public mutating func encode(_ value: Double) throws(CodingError.Encoding) { try innerEncoder.encode(value); elementIndex &+= 1 }
+        public mutating func encode(_ value: Double) throws(CodingError.Encoding) {
+            let idx = elementIndex &+ 1
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, idx)
+            do throws(CodingError.Encoding) {
+                try innerEncoder.encode(value)
+                elementIndex = idx
+            } catch {
+                innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+                throw error
+            }
+        }
         @inlinable @_lifetime(self: copy self)
-        public mutating func encode(_ value: Float) throws(CodingError.Encoding) { try innerEncoder.encode(value); elementIndex &+= 1 }
+        public mutating func encode(_ value: Float) throws(CodingError.Encoding) {
+            let idx = elementIndex &+ 1
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, idx)
+            do throws(CodingError.Encoding) {
+                try innerEncoder.encode(value)
+                elementIndex = idx
+            } catch {
+                innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+                throw error
+            }
+        }
         @inlinable @_lifetime(self: copy self)
-        public mutating func encode(_ value: Int) throws(CodingError.Encoding) { try innerEncoder.encode(value); elementIndex &+= 1 }
+        public mutating func encode(_ value: Int) throws(CodingError.Encoding) {
+            let idx = elementIndex &+ 1
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, idx)
+            do throws(CodingError.Encoding) {
+                try innerEncoder.encode(value)
+                elementIndex = idx
+            } catch {
+                innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+                throw error
+            }
+        }
         @inlinable @_lifetime(self: copy self)
-        public mutating func encode(_ value: Int64) throws(CodingError.Encoding) { try innerEncoder.encode(value); elementIndex &+= 1 }
+        public mutating func encode(_ value: Int64) throws(CodingError.Encoding) {
+            let idx = elementIndex &+ 1
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, idx)
+            do throws(CodingError.Encoding) {
+                try innerEncoder.encode(value)
+                elementIndex = idx
+            } catch {
+                innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+                throw error
+            }
+        }
         @inlinable @_lifetime(self: copy self)
-        public mutating func encode(_ value: UInt64) throws(CodingError.Encoding) { try innerEncoder.encode(value); elementIndex &+= 1 }
+        public mutating func encode(_ value: UInt64) throws(CodingError.Encoding) {
+            let idx = elementIndex &+ 1
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, idx)
+            do throws(CodingError.Encoding) {
+                try innerEncoder.encode(value)
+                elementIndex = idx
+            } catch {
+                innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+                throw error
+            }
+        }
         @inlinable @_lifetime(self: copy self)
         public mutating func encode(_ value: UInt8) throws(CodingError.Encoding) { try innerEncoder.encode(value); elementIndex &+= 1 }
         @inlinable @_lifetime(self: copy self)
@@ -1762,7 +2427,17 @@ extension CBORDirectEncoder {
 
         @inline(__always) @_alwaysEmitIntoClient @_lifetime(self: copy self)
         public mutating func encode<T: CBOREncodable & ~Copyable>(_ value: borrowing T) throws(CodingError.Encoding) {
-            try encodeElement { enc throws(CodingError.Encoding) in try value.encode(to: &enc) }
+            elementIndex &+= 1
+            innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+            let elementStart = innerEncoder.state.data._count
+            do throws(CodingError.Encoding) {
+                try value.encode(to: &innerEncoder)
+            } catch {
+                innerEncoder.state.data._count = elementStart
+                elementIndex &-= 1
+                innerEncoder.state._setCodingPathArrayIndex(at: codingPathIndex, elementIndex)
+                throw error
+            }
         }
     }
 
@@ -1790,6 +2465,15 @@ extension CBORDirectEncoder {
             }
         }
 
+        @usableFromInline
+        @frozen
+        internal struct _KeyFrame {
+            @usableFromInline let entryStart: Int
+            @usableFromInline let keyPayloadStart: Int
+            @usableFromInline let keyPayloadLen: Int
+            @usableFromInline let isASCII: Bool
+        }
+
         @usableFromInline var innerEncoder: CBORDirectEncoder
         @usableFromInline let trackCanonicalEntries: Bool
         @usableFromInline var entryCount: Int = 0
@@ -1806,6 +2490,96 @@ extension CBORDirectEncoder {
         @inlinable
         public var codingPath: CodingPath { innerEncoder.codingPath }
 
+        @usableFromInline
+        @inline(never)
+        @_lifetime(self: copy self)
+        internal mutating func _beginUTF8Key(_ key: UTF8Span) -> _KeyFrame {
+            let entryStart = innerEncoder.state.data._count
+            var keyPayloadStart = entryStart
+            var keyCount = 0
+            var ascii = key.isKnownASCII
+            key.span.withUnsafeBufferPointer { keyBuffer in
+                keyCount = keyBuffer.count
+                let hdrLen = CBORDirectEncoder._headerByteLength(for: UInt64(bitPattern: Int64(keyCount)))
+                keyPayloadStart = entryStart &+ hdrLen
+                CBORDirectEncoder._writeRawPayload(
+                    major: 3,
+                    ptr: keyBuffer.baseAddress,
+                    count: keyCount,
+                    to: &self.innerEncoder.state.data
+                )
+                if self.trackCanonicalEntries && !ascii {
+                    ascii = keyBuffer.allSatisfy { $0 < 0x80 }
+                }
+            }
+            innerEncoder.state._setTopDictionaryDataKey(offset: keyPayloadStart, count: keyCount)
+            return _KeyFrame(
+                entryStart: entryStart,
+                keyPayloadStart: keyPayloadStart,
+                keyPayloadLen: keyCount,
+                isASCII: ascii
+            )
+        }
+
+        @usableFromInline
+        @inline(never)
+        @_lifetime(self: copy self)
+        internal mutating func _beginStaticKey(_ staticKey: StaticString) -> _KeyFrame {
+            if _fastPath(staticKey.hasPointerRepresentation) {
+                let entryStart = innerEncoder.state.data._count
+                let keyCount = staticKey.utf8CodeUnitCount
+                let hdrLen = CBORDirectEncoder._headerByteLength(for: UInt64(bitPattern: Int64(keyCount)))
+                let keyPayloadStart = entryStart &+ hdrLen
+                CBORDirectEncoder._writeRawPayload(
+                    major: 3,
+                    ptr: UnsafeRawPointer(staticKey.utf8Start),
+                    count: keyCount,
+                    to: &innerEncoder.state.data
+                )
+                innerEncoder.state._setTopDictionaryDataKey(offset: keyPayloadStart, count: keyCount)
+                return _KeyFrame(
+                    entryStart: entryStart,
+                    keyPayloadStart: keyPayloadStart,
+                    keyPayloadLen: keyCount,
+                    isASCII: staticKey.isASCII
+                )
+            }
+            var buf: InlineArray<4, UInt8> = [0, 0, 0, 0]
+            var len = 0
+            for b in staticKey.unicodeScalar.utf8 {
+                buf[len] = b
+                len &+= 1
+            }
+            return _beginUTF8Key(UTF8Span(unchecked: buf.span.extracting(0..<len), isKnownASCII: staticKey.isASCII))
+        }
+
+        @usableFromInline
+        @inline(never)
+        @_lifetime(self: copy self)
+        internal mutating func _abortKey(_ frame: _KeyFrame) {
+            innerEncoder.state._clearTopDictionaryKey()
+            innerEncoder.state.data._count = frame.entryStart
+        }
+
+        @usableFromInline
+        @inline(never)
+        @_lifetime(self: copy self)
+        internal mutating func _endKey(_ frame: _KeyFrame) {
+            innerEncoder.state._clearTopDictionaryKey()
+            let entryEnd = innerEncoder.state.data._count
+            entryCount &+= 1
+            if trackCanonicalEntries {
+                if !frame.isASCII { sawNonASCIIKey = true }
+                entries.append(_MapEntry(
+                    entryStart: frame.entryStart,
+                    entryEnd: entryEnd,
+                    keyPayloadStart: frame.keyPayloadStart,
+                    keyPayloadLen: frame.keyPayloadLen,
+                    isASCII: frame.isASCII
+                ))
+            }
+        }
+
         @inlinable
         @_lifetime(self: copy self)
         public mutating func encodeKey(
@@ -1813,17 +2587,14 @@ extension CBORDirectEncoder {
             valueEncoder: (inout CBORDirectEncoder) throws(CodingError.Encoding) -> Void
         ) throws(CodingError.Encoding) {
             let entryStart = innerEncoder.state.data._count
-            innerEncoder.state.currentTopCodingPathNode.pointee.clearBorrowedDictionaryKey()
-            defer { innerEncoder.state.currentTopCodingPathNode.pointee.clearBorrowedDictionaryKey() }
+            innerEncoder.state._clearTopDictionaryKey()
+            defer { innerEncoder.state._clearTopDictionaryKey() }
 
             var capturedKeyPayloadStart = -1
             var capturedKeyPayloadLen = 0
             var capturedIsASCII = true
             var capturedString: String? = nil
 
-            // A caller may catch a failed entry and keep encoding the map. Drop the partial
-            // key and value so the body stays a run of complete entries; otherwise the
-            // canonical reorder copies bytes no recorded entry covers into the output.
             do throws(CodingError.Encoding) {
                 try DictionaryKeyEncoder.withWrapper(
                     &innerEncoder,
@@ -1834,23 +2605,23 @@ extension CBORDirectEncoder {
                     closure: keyEncoder
                 )
 
-                if trackCanonicalEntries {
-                    if capturedKeyPayloadStart < 0 {
-                        let keyEnd = innerEncoder.state.data._count
-                        if keyEnd > entryStart {
-                            let b0 = innerEncoder.state.data.bytes._loadByteUnchecked(entryStart)
-                            if (b0 &>> 5) == 3 {
-                                let info = b0 & 0x1F
-                                let hdrLen: Int
-                                if info < 24 { hdrLen = 1 }
-                                else if info == 24 { hdrLen = 2 }
-                                else if info == 25 { hdrLen = 3 }
-                                else if info == 26 { hdrLen = 5 }
-                                else if info == 27 { hdrLen = 9 }
-                                else { hdrLen = -1 }
-                                if hdrLen > 0 && entryStart &+ hdrLen <= keyEnd {
-                                    capturedKeyPayloadStart = entryStart &+ hdrLen
-                                    capturedKeyPayloadLen = keyEnd &- capturedKeyPayloadStart
+                if capturedKeyPayloadStart < 0 {
+                    let keyEnd = innerEncoder.state.data._count
+                    if keyEnd > entryStart {
+                        let b0 = innerEncoder.state.data.bytes._loadByteUnchecked(entryStart)
+                        if (b0 &>> 5) == 3 {
+                            let info = b0 & 0x1F
+                            let hdrLen: Int
+                            if info < 24 { hdrLen = 1 }
+                            else if info == 24 { hdrLen = 2 }
+                            else if info == 25 { hdrLen = 3 }
+                            else if info == 26 { hdrLen = 5 }
+                            else if info == 27 { hdrLen = 9 }
+                            else { hdrLen = -1 }
+                            if hdrLen > 0 && entryStart &+ hdrLen <= keyEnd {
+                                capturedKeyPayloadStart = entryStart &+ hdrLen
+                                capturedKeyPayloadLen = keyEnd &- capturedKeyPayloadStart
+                                if trackCanonicalEntries {
                                     var ascii = true
                                     for idx in capturedKeyPayloadStart..<keyEnd {
                                         if innerEncoder.state.data.bytes._loadByteUnchecked(idx) >= 0x80 {
@@ -1863,6 +2634,8 @@ extension CBORDirectEncoder {
                             }
                         }
                     }
+                }
+                if trackCanonicalEntries {
                     guard capturedKeyPayloadStart >= 0 else {
                         throw CodingError.invalidEncodedValue(
                             valueDescription: "non-text map key",
@@ -1872,10 +2645,16 @@ extension CBORDirectEncoder {
                     }
                 }
 
-                if var ownedKey = capturedString {
+                if capturedKeyPayloadStart >= 0 {
+                    innerEncoder.state._setTopDictionaryDataKey(
+                        offset: capturedKeyPayloadStart,
+                        count: capturedKeyPayloadLen
+                    )
+                    try valueEncoder(&innerEncoder)
+                } else if var ownedKey = capturedString {
                     try ownedKey.withUTF8 { keyBuf throws(CodingError.Encoding) in
                         innerEncoder.state.currentTopCodingPathNode.pointee.setBorrowedDictionaryKey(keyBuf)
-                        defer { innerEncoder.state.currentTopCodingPathNode.pointee.clearBorrowedDictionaryKey() }
+                        defer { innerEncoder.state._clearTopDictionaryKey() }
                         try valueEncoder(&innerEncoder)
                     }
                 } else {
@@ -1907,37 +2686,14 @@ extension CBORDirectEncoder {
             key: UTF8Span,
             valueEncoder: (inout CBORDirectEncoder) throws(CodingError.Encoding) -> Void
         ) throws(CodingError.Encoding) {
-            try key.span.withUnsafeBufferPointer { keyBuffer throws(CodingError.Encoding) in
-                let entryStart = innerEncoder.state.data._count
-                let keyCount = keyBuffer.count
-                let hdrLen = CBORDirectEncoder._headerByteLength(for: UInt64(bitPattern: Int64(keyCount)))
-                let keyPayloadStart = entryStart &+ hdrLen
-                CBORDirectEncoder._writeRawPayload(major: 3, ptr: keyBuffer.baseAddress, count: keyCount, to: &innerEncoder.state.data)
-
-                innerEncoder.state.currentTopCodingPathNode.pointee.setBorrowedDictionaryKey(keyBuffer)
-                defer { innerEncoder.state.currentTopCodingPathNode.pointee.clearBorrowedDictionaryKey() }
-                do throws(CodingError.Encoding) {
-                    try valueEncoder(&innerEncoder)
-                } catch {
-                    // Drop the key and partial value (see encodeKey).
-                    innerEncoder.state.data._count = entryStart
-                    throw error
-                }
-
-                let entryEnd = innerEncoder.state.data._count
-                entryCount &+= 1
-                if trackCanonicalEntries {
-                    let ascii = key.isKnownASCII || keyBuffer.allSatisfy { $0 < 0x80 }
-                    if !ascii { sawNonASCIIKey = true }
-                    entries.append(_MapEntry(
-                        entryStart: entryStart,
-                        entryEnd: entryEnd,
-                        keyPayloadStart: keyPayloadStart,
-                        keyPayloadLen: keyCount,
-                        isASCII: ascii
-                    ))
-                }
+            let frame = _beginUTF8Key(key)
+            do throws(CodingError.Encoding) {
+                try valueEncoder(&innerEncoder)
+            } catch {
+                _abortKey(frame)
+                throw error
             }
+            _endKey(frame)
         }
 
         @inline(__always)
@@ -1951,25 +2707,42 @@ extension CBORDirectEncoder {
         @_alwaysEmitIntoClient
         @_lifetime(self: copy self)
         public mutating func encode(field: some EncodingField, valueEncoder: (inout CBORDirectEncoder) throws(CodingError.Encoding) -> Void) throws(CodingError.Encoding) {
-            try field.withUTF8Span { span throws(CodingError.Encoding) in
-                try self.encode(key: span, valueEncoder: valueEncoder)
+            let frame = field.withUTF8Span { span in self._beginUTF8Key(span) }
+            do throws(CodingError.Encoding) {
+                try valueEncoder(&innerEncoder)
+            } catch {
+                _abortKey(frame)
+                throw error
             }
+            _endKey(frame)
         }
 
         @inline(__always)
         @_alwaysEmitIntoClient
         @_lifetime(self: copy self)
         public mutating func encode(field: some StaticStringEncodingField, valueEncoder: (inout CBORDirectEncoder) throws(CodingError.Encoding) -> Void) throws(CodingError.Encoding) {
-            try field.withUTF8Span { span throws(CodingError.Encoding) in
-                try self.encode(key: span, valueEncoder: valueEncoder)
+            let frame = _beginStaticKey(field.staticString)
+            do throws(CodingError.Encoding) {
+                try valueEncoder(&innerEncoder)
+            } catch {
+                _abortKey(frame)
+                throw error
             }
+            _endKey(frame)
         }
 
         @inline(__always)
         @_alwaysEmitIntoClient
         @_lifetime(self: copy self)
         public mutating func encode<T: CBOREncodable & ~Copyable>(key: UTF8Span, value: borrowing T) throws(CodingError.Encoding) {
-            try self.encode(key: key) { enc throws(CodingError.Encoding) in try value.encode(to: &enc) }
+            let frame = _beginUTF8Key(key)
+            do throws(CodingError.Encoding) {
+                try value.encode(to: &innerEncoder)
+            } catch {
+                _abortKey(frame)
+                throw error
+            }
+            _endKey(frame)
         }
 
         @inline(__always)
@@ -1983,7 +2756,28 @@ extension CBORDirectEncoder {
         @_alwaysEmitIntoClient
         @_lifetime(self: copy self)
         public mutating func encode<T: CBOREncodable & ~Copyable>(field: some EncodingField, value: borrowing T) throws(CodingError.Encoding) {
-            try self.encode(field: field) { enc throws(CodingError.Encoding) in try value.encode(to: &enc) }
+            let frame = field.withUTF8Span { span in self._beginUTF8Key(span) }
+            do throws(CodingError.Encoding) {
+                try value.encode(to: &innerEncoder)
+            } catch {
+                _abortKey(frame)
+                throw error
+            }
+            _endKey(frame)
+        }
+
+        @inline(__always)
+        @_alwaysEmitIntoClient
+        @_lifetime(self: copy self)
+        public mutating func encode<T: CBOREncodable & ~Copyable>(field: some StaticStringEncodingField, value: borrowing T) throws(CodingError.Encoding) {
+            let frame = _beginStaticKey(field.staticString)
+            do throws(CodingError.Encoding) {
+                try value.encode(to: &innerEncoder)
+            } catch {
+                _abortKey(frame)
+                throw error
+            }
+            _endKey(frame)
         }
     }
 
@@ -2018,7 +2812,6 @@ extension CBORDirectEncoder {
             self.keyPayloadStart = end &- utf8Count
             self.keyPayloadLen = utf8Count
             self.isASCII = string.utf8.allSatisfy { $0 < 0x80 }
-            self.capturedString = string
             _ = start
         }
 
@@ -2031,7 +2824,6 @@ extension CBORDirectEncoder {
             self.keyPayloadStart = end &- utf8Count
             self.keyPayloadLen = utf8Count
             self.isASCII = span.isKnownASCII || span.span.withUnsafeBufferPointer { $0.allSatisfy { $0 < 0x80 } }
-            self.capturedString = String(copying: span)
         }
 
         @usableFromInline

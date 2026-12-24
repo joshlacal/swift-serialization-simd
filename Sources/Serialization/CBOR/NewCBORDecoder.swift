@@ -30,20 +30,33 @@ import WASILibc
 
 @available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
 extension NewCBORDecoder {
+    @usableFromInline
+    @inline(never)
+    @_lifetime(copy bytes, copy options)
+    internal static func _makeRootDecoder(
+        bytes: RawSpan,
+        options: _Borrow<Options>,
+        pathStorage: UnsafeMutablePointer<_DecoderCodingPathStorage>
+    ) -> CBORParserDecoder {
+        let state = CBORParserDecoder.ParserState(
+            bytes: bytes,
+            options: options,
+            pathStorage: pathStorage
+        )
+        return CBORParserDecoder(state: state)
+    }
+
     @inlinable
     public func decode<T: CBORDecodable & ~Copyable>(
         _ type: T.Type,
         from bytes: RawSpan
     ) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        var rootNode = CBORParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &rootNode) { ptr throws(CodingError.Decoding) in
-            let state = CBORParserDecoder.ParserState(bytes: bytes, options: localOptions&, topCodingPathNode: ptr)
-            var inner = CBORParserDecoder(state: state)
-            let result = try inner.decode(type)
-            try inner._finishDecode()
-            return result
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = Self._makeRootDecoder(bytes: bytes, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try inner.decode(type)
+        try inner._finishDecode()
+        return result
     }
 
     @inlinable
@@ -63,15 +76,12 @@ extension NewCBORDecoder {
         _ type: T.Type,
         from bytes: RawSpan
     ) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        var rootNode = CBORParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &rootNode) { ptr throws(CodingError.Decoding) in
-            let state = CBORParserDecoder.ParserState(bytes: bytes, options: localOptions&, topCodingPathNode: ptr)
-            var inner = CBORParserDecoder(state: state)
-            let result = try T.decode(from: &inner)
-            try inner._finishDecode()
-            return result
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = Self._makeRootDecoder(bytes: bytes, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try T.decode(from: &inner)
+        try inner._finishDecode()
+        return result
     }
 
 #if !hasFeature(Embedded)
@@ -81,15 +91,12 @@ extension NewCBORDecoder {
         _ type: T.Type,
         from bytes: RawSpan
     ) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        var rootNode = CBORParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &rootNode) { ptr throws(CodingError.Decoding) in
-            let state = CBORParserDecoder.ParserState(bytes: bytes, options: localOptions&, topCodingPathNode: ptr)
-            var inner = CBORParserDecoder(state: state)
-            let result = try inner.decode(type)
-            try inner._finishDecode()
-            return result
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = Self._makeRootDecoder(bytes: bytes, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try inner.decode(type)
+        try inner._finishDecode()
+        return result
     }
 #endif
 
@@ -102,13 +109,11 @@ extension NewCBORDecoder {
     ) throws(CodingError.Decoding) -> (value: T, bytesConsumed: Int) {
         var localOptions = self.options
         localOptions.allowTrailingBytes = true
-        var rootNode = CBORParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &rootNode) { ptr throws(CodingError.Decoding) in
-            let state = CBORParserDecoder.ParserState(bytes: bytes, options: localOptions&, topCodingPathNode: ptr)
-            var inner = CBORParserDecoder(state: state)
-            let result = try inner.decode(type)
-            return (result, inner.bytesConsumed)
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = Self._makeRootDecoder(bytes: bytes, options: localOptions&, pathStorage: pathOwner.ptr)
+        let result = try inner.decode(type)
+        return (result, inner.bytesConsumed)
     }
 
     /// Opens a `CBORParserDecoder` directly over `bytes` for multi-object stream frames
@@ -118,15 +123,12 @@ extension NewCBORDecoder {
         from bytes: RawSpan,
         _ body: (inout CBORParserDecoder) throws(CodingError.Decoding) -> T
     ) throws(CodingError.Decoding) -> T {
-        let localOptions = self.options
-        var rootNode = CBORParserDecoder.CodingPathNode.root
-        return try withUnsafeMutablePointer(to: &rootNode) { ptr throws(CodingError.Decoding) in
-            let state = CBORParserDecoder.ParserState(bytes: bytes, options: localOptions&, topCodingPathNode: ptr)
-            var inner = CBORParserDecoder(state: state)
-            let result = try body(&inner)
-            try inner._finishDecode()
-            return result
-        }
+        let pathOwner = _DecoderCodingPathOwner.acquire()
+        defer { pathOwner._endScope() }
+        var inner = Self._makeRootDecoder(bytes: bytes, options: self.options&, pathStorage: pathOwner.ptr)
+        let result = try body(&inner)
+        try inner._finishDecode()
+        return result
     }
 
     /// Validates a complete CBOR / DAG-CBOR item in `bytes` and returns the number of bytes consumed.
@@ -560,12 +562,20 @@ internal enum _CBORWireValidator {
                 offset &+= Int(argument)
             case 4:
                 guard argument <= UInt64(end &- offset) else { throw .invalidLength(offset: itemOff) }
-                pending &+= argument
+                let (nextPending4, ov4) = pending.addingReportingOverflow(argument)
+                guard !ov4 else { throw .invalidLength(offset: itemOff) }
+                pending = nextPending4
             case 5:
                 guard argument <= UInt64((end &- offset) / 2) else { throw .invalidLength(offset: itemOff) }
-                pending &+= argument &* 2
+                let (pairs, mulOv) = argument.multipliedReportingOverflow(by: 2)
+                guard !mulOv else { throw .invalidLength(offset: itemOff) }
+                let (nextPending5, ov5) = pending.addingReportingOverflow(pairs)
+                guard !ov5 else { throw .invalidLength(offset: itemOff) }
+                pending = nextPending5
             case 6:
-                pending &+= 1
+                let (nextPending6, ov6) = pending.addingReportingOverflow(1)
+                guard !ov6 else { throw .invalidLength(offset: itemOff) }
+                pending = nextPending6
             default:
                 break
             }
